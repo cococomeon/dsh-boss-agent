@@ -1,233 +1,204 @@
-# dsh-boss-agent 使用手册
+# dsh-boss-agent 使用手册（通俗版）
 
-一个「老板会话」把任务派到**别的工区**里执行：他在 AAA 工区开会话、在 CMC 工区开会话、在 SDK 工区开会话，
-你只跟老板对话；子会话干完把结构化回报交回来。
+## 一句话说清它是什么
 
-> 版本对应：M0–M3（仓库 `cococomeon/dsh-boss-agent`，`72bb614b`）。
-> 本手册是唯一权威说明；`skill/SKILL.md` 是喂给模型的简版，README 是给开发看的实现说明。
+**你雇了一个包工头。**
+
+你自己待在办公室（当前会话），不用跑工地。你把活儿交代给他，他跑去 AFA 的工地、CMC 的工地、SDK 的工地
+各开一个施工队，每个队在自己工地上干活，干完把验收单交回来。中间哪个队碰上拿不准的事，他不让工人直接
+来敲你门，而是把几个队的问题攒成一串，一次问你。
+
+你能看到的：任务板上多一张总卡（父卡）和几张小卡（子卡），每个工地那边的会话列表里多出一个叫
+`[boss] …` 的会话。
+你看不到的：他来回跑腿的过程——这个你不用管。
 
 ---
 
-## 1. 三十秒上手
+## 闭环是什么：你只需要出手三次
+
+整套东西就为了一件事——**让一个跨工区的活儿有始有终**。所谓闭环，就是下面这圈能自己转完：
+
+```
+  你说一句 ──▶ 他拆活、派人 ──▶ 工人干活 ──▶ 结果带证据回到你面前 ──▶ 你点头收尾
+      ▲                                                                        │
+      └────────────────────────  下次再来  ◀──────────────────────────────────┘
+```
+
+这一圈里**只有三个地方需要你亲自出手**，其余全自动：
+
+| 你出手 | 在哪一步 | 花多久 |
+| --- | --- | --- |
+| ① 把任务说清楚 | 开头，一句话 | 1 分钟 |
+| ② 回答攒起来的问题（可能没有） | 中间，某个工人卡住时 | 随手一句 |
+| ③ 说「收尾」 | 结尾，看过汇报之后 | 1 分钟 |
+
+**没有第三步就不算闭环**——活儿干完了卡还挂在那儿，你以为没做完、他以为做完了，这是最常见的"不闭环"。
+
+---
+
+## 一次完整的闭环长什么样
+
+你说这么一句：
+
+> AFA 柜面转账要加个幂等开关（默认关），CMC 那边补偿任务得跟着改，SDK 里那个组件也顺手升一版。
+
+**第 1 步：他先跟你确认拆法**
+> 「我拆成三件：AFA 在 space2 改交易层、CMC 在 cmcspace1 改补偿任务、SDK 升组件版本。三边并行，互不干扰，
+> 分支分别是 X / Y / Z。行不行？」
+> 你回：行。
+
+**第 2 步：他派人**（你什么都不用做）
+任务板上立刻出现：1 张父卡「柜面转账加幂等开关」+ 3 张子卡，每张子卡钉着各自的工地。
+同时 AFA space2、CMC cmcspace1、SDK 这三个工地的会话列表里，各多出一个 `[boss] …` 会话。
+
+**第 3 步：工人干活，你随时可以瞄一眼**
+> 你问：现在怎么样了？
+> 他答：AFA 编译过了在跑用例；CMC 改完在自测；SDK 刚开完会话在拉依赖。
+
+**第 4 步：有工人卡住了（这一步是重点）**
+> CMC 那个队举手：「cmcspace1 里还有别人的在途改动，能不能换 cmcspace3？」
+>
+> 他不让工人直接弹窗打断你，而是把几个队的问题**攒成一批**一次问你：
+> 「两个问题：① CMC 换 cmcspace3 行不行？② SDK 那个组件要不要连 AFA 的旧接口一起兼容？」
+>
+> 你一次答完，两个队各自继续干——**还是原来那个会话接着干，不是重开一个**，上下文没丢。
+
+**第 5 步：结果带证据回到你面前**
+> 他给你一份汇总：三件事各自的结论、改了哪些文件、跑过什么命令、分支对不对、有没有改了不该改的地方。
+> 哪个队是「自己说做完了但拿不出证据」，他直接标失败——**工人自己说完成不算数**。
+
+**第 6 步：你点头收尾**
+> 你说：收尾。
+> 他把总卡正式关掉，这单活儿结案。**到这里闭环才成立。**
+
+---
+
+## 为什么这圈能自己转完（四道保险）
+
+| 你担心的 | 他的做法 |
+| --- | --- |
+| 两个活儿抢同一个工地、互相踩 | 派之前先查工地有没有被占用；被占就换下一个（AFA 有 5 个空间，自动挑空闲的）；全被占就**停下来报告**，绝不硬塞 |
+| 工人说「做完了」其实没做完 | 只认结构化验收单（改了什么、跑了什么命令、什么输出）；拿不出就是失败，还附越界检查（改了边界外的文件会点名） |
+| 一个工人失败把整条链拖死 | 失败不连坐：那一个标失败、原因留档，其它照常跑完，最后一起汇报 |
+| 你在看板上手快点了「运行」那张子卡 | 他检测到有人接手就主动让位、不再碰那个工地（标成「已让位」），不会两边同时改 |
+
+---
+
+## 平时你只需要记四句话
+
+```
+1. 「把这个派给 AFA 和 CMC」   → 他开始干
+2. 「现在怎么样了？」            → 他报进度
+3. 「那就用 A 方案」             → 他把答复转给问你的那个队
+4. 「收尾」                      → 他把总卡关掉，结案
+```
+
+除非你要精确控制，否则**不用记任何工具名**。想直接下命令，看附录 B。
+
+---
+
+## 三种常见情况怎么走
+
+**一、一个产品的活**
+说清「在哪个模块做什么 + 做完怎么算过」，他派一个队，干完给你验收单，你说收尾。最短闭环，通常一轮就完。
+
+**二、几个产品同时干**
+一句话说完，他按工地拆开并行派。你只需要知道一件事：**同一个工地同一时刻只能有一个队**。
+所以 AFA 要同时干三件事时，他会自动分到三个空间（master / space1 / space2…），不用你安排。
+
+**三、后一步要用前一步的结论**
+比如 SDK 升版本得按 AFA 的新接口来。这时候要**串行**：让他先把 AFA 干完、你看过结论，再让他派 SDK。
+一句「等 AFA 的结果出来再派 SDK」就行。
+
+---
+
+## 出问题了，按你看到的现象找
+
+| 你看到的 | 什么意思 | 怎么办 |
+| --- | --- | --- |
+| 他说「工区都被占了」 | 那几个工地都有别的会话在用 | 关掉占用的会话，或让他换产品／指定工地 |
+| 子会话起来了，但那个工地的会话列表里没有 | 那个目录没被登记成 DSH 工作区 | 让他换一个已登记的工地，或先把目录登记成工作区 |
+| 一直显示在干，很久没动静 | 工人没输出了 | 超过 15 分钟会标「停滞」；可以让他催一句，或直接停掉 |
+| 验收单一直拿不到 | 工人没按格式交结果 | 让他补一句「按格式交验收单」；或停掉重派 |
+| 他说「还不能收尾」 | 还有队在跑、或在等你回答问题 | 看列出的阻塞项，逐个答或停 |
+| 任务板上同一个子卡出现两条执行记录 | 老版本的问题，已修 | 现在同一张卡只留一条记录 |
+| 他说不知道 boss_ 工具（工具不见了） | 插件没加载上 | `touch ~/.dsh/profiles/web/cordis.patch.yml` 等几秒；还不行再重启 `dsh web` |
+
+---
+
+## 十分钟上手清单
+
+- [ ] **第 1 分钟**：找一个真活儿——某个产品工区里的一件小事（改个配置、加条日志都行）。
+- [ ] **第 3 分钟**：跟他说「把这件事派到 <产品>」，顺手说清两件：**能改哪些目录**、**怎么算做完**。
+- [ ] **第 5 分钟**：去任务板看一眼——是不是多了父卡和子卡；再去那个产品的工区会话列表，是不是多了 `[boss] …`。
+- [ ] **第 8 分钟**：问一句「现在怎么样了」，看他的进度汇报。
+- [ ] **第 10 分钟**：让他收尾。**这一下点完，你才算走完一次闭环。**
+
+走通一遍以后，剩下要学的只有两件事：怎么把任务写清楚（附录 A）、卡住时怎么处理（上一节）。
+
+---
+
+# 附录（要精确控制时才看）
+
+## A. 任务怎么写才不返工
+
+一句话原则：**一件活 = 一个工地 + 一条能判定的完成标准**。按工地拆，不要按步骤拆
+（同一工地里的多个步骤，让那个队自己安排）。
+
+| 要说清 | 好例子 | 坏例子 |
+| --- | --- | --- |
+| 在哪儿做什么、默认行为是什么 | 「在 afa-svc-tx 加幂等开关，默认关闭，开关名 idempotent.enabled」 | 「优化下转账逻辑」 |
+| 能改哪些目录 | `afa-parent/afa-svc-tx/**` | 「别乱改」（等于没说） |
+| 怎么算做完 | 「mvn -q -pl afa-svc-tx install -DskipTests 退出码 0」 | 「测试通过」 |
+| 要不要切分支 | 「先切到分支 KH000xxx-柜面幂等 再动手」 | 只给分支名、不说切 |
+
+## B. 命令速查（记不住工具名就复制这段）
 
 ```js
-// ① 派出去（同一笔任务用同一个 taskKey）
+// 派活（同一笔任务用同一个 taskKey，会自动共用一张父卡）
 boss_dispatch({
-  product: "AFA",
+  product: "AFA",                 // 已配好：AFA/CMC/SDK/ACF/EUREKA/IDE/ATS/AAC/APM/SKYWALKING/LOGKEEPER-*
   taskKey: "kd-20261203-1",
   taskTitle: "柜面转账加幂等开关",
-  goal: "在 afa-svc-tx 里给转账场景加幂等开关（默认关闭，开关名 idempotent.enabled）；先切到分支 KH000xxx-柜面幂等。",
+  goal: "在 afa-svc-tx 加幂等开关（默认关闭，idempotent.enabled）；先切到分支 KH000xxx 再动手。",
   boundary: ["afa-parent/afa-svc-tx/**"],
-  acceptance: ["mvn -q -pl afa-svc-tx -am install -DskipTests 退出码 0"]
+  acceptance: ["mvn -q -pl afa-svc-tx install -DskipTests 退出码 0"]
 })
 
-// ② 看它干到哪了（state + 最近 2000 字输出）
-boss_status({ subtaskId: "sub-…" })
-
-// ③ 收证据（结构化回报 + 越界差分 + 分支核对）
-boss_collect({ subtaskId: "sub-…" })
-
-// ④ 整笔收尾（判定通过才落终态）
-boss_summary({ taskKey: "kd-20261203-1" })
-boss_finish({ taskKey: "kd-20261203-1" })
+boss_status({})                              // 全部进度 + 最近输出
+boss_collect({ subtaskId: "sub-…" })         // 验收单 + 越界检查 + 分支核对
+boss_inbox({})                               // 谁在等你回答（含已干完但问题还开着的）
+boss_answer({ subtaskId: "sub-…", answer: "换 cmcspace3，可以" })
+boss_close({ subtaskId: "sub-…" })           // 不想等了，停掉（注意：会记成失败）
+boss_summary({ taskKey: "kd-20261203-1" })   // 整笔任务的收口视图 + 能不能收尾
+boss_finish({ taskKey: "kd-20261203-1" })    // 真正收尾，关掉父卡
 ```
 
-四步之外只有两件事：子会话**问你**（`boss_inbox` → `boss_answer`），以及你不想等了（`boss_close`）。
+## C. 状态都什么意思
 
----
-
-## 2. 心智模型（看懂这五条就够用）
-
-1. **一笔任务 = 一张父卡 + N 张子卡**。任务板上是真父子关系，子卡钉着目标工区。同 `taskKey` 的多次派发共用一张父卡。
-2. **子任务由老板驱动**：`boss_dispatch` 在目标工区建**真实会话**（该工区会话列表里能看到 `[boss] …`），塞一份 7 段自包含任务书。
-3. **子会话只有两个老板工具**：`boss_report`（交结构化结果）、`boss_ask_parent`（问问题）。它碰不到 `boss_dispatch`，所以不会自己再往下派。
-4. **工区先判占用再选**：`products.<产品>.workspaces` 从前往后取第一个「存在 + 未被占用」；全被占就返回 `workspace-blocked`，不硬塞。
-5. **结论只认证据**：`boss_collect` 同时给越界差分与分支核对；拿不到结构化回报就是 `failed`，子会话自己说「完成了」不算。
-
----
-
-## 3. 装与生效（已经装好了，这里只是备查）
-
-| 项 | 位置 |
+| 状态 | 人话 |
 | --- | --- |
-| 插件仓库 | `default-workspace/dsh-boss-agent`（远端 `github.com/cococomeon/dsh-boss-agent`） |
-| profile 接线 | `~/.dsh/profiles/web/package.json`（link 依赖 + bundles）、`cordis.patch.yml` 的 `id: boss-agent` 段 |
-| 账本 | `~/.dsh/boss-agent/ledger.json`（子任务↔会话↔卡 映射） |
-| 审计 | `~/.dsh/boss-agent/audit-YYYYMMDD.jsonl`（一行一事件） |
-| 基线快照 | `~/.dsh/boss-agent/baseline/`（派发时的脏文件清单，用于越界差分） |
-| skill | `~/.dsh/skills/boss-agent/SKILL.md`（`/boss-agent` 或话里带「派到别的工区」自动命中） |
+| `running` | 正在干 |
+| `waiting_answer` | 卡住了，在等你回答 |
+| `done` | 干完了，验收单也交了 |
+| `failed` | 干完了但没过验收（或没交验收单） |
+| `blocked` | 没开工：没空闲工地，或必须你先拍板 |
+| `stalled` | 长时间没动静 / 问题太久没人答 |
+| `yielded` | 你（或别人）接手了这张卡，他让位了 |
 
-**改完插件 `lib/` 不用重启**：`touch ~/.dsh/profiles/web/cordis.patch.yml` 一次，`dsh-hmr` 会重载这一行（约 3–5 秒）。
-热载失败才需要重启 `dsh web`，而**重启会中断正在跑的会话**——排到空闲时间再做。
+## D. 想改配置
 
-验证是否加载：新会话的预设选择器里能看到 `boss` / `boss-worker`，或问一句「列出你的 boss_ 工具」。
+改 `~/.dsh/profiles/web/cordis.patch.yml` 里 `id: boss-agent` 那段，改完 `touch` 一下这个文件就生效（不用重启）：
+产品→工地候选表、子会话用哪个模型、多久没动静算停滞（默认 15 分钟）、问题多久没人答算超时（默认 30 分钟）、
+要不要同步任务板、要不要做越界检查、要不要判工地占用、网关挂了要不要改走任务板。
 
----
+## E. 想查旧账
 
-## 4. 工具参考
+- `~/.dsh/boss-agent/audit-*.jsonl`：谁在哪个工地、什么时候、被派了什么、答了什么、何时收尾（一行一件事）。
+- `~/.dsh/boss-agent/ledger.json`：子任务 ↔ 会话 ↔ 卡片 的对应关系。
+- 清掉测试痕迹：`rm -rf ~/.dsh/boss-agent`（证据也一起没）。
 
-### 4.1 宿主侧（老板用，8 个）
+## F. 现在还不支持的（别指望）
 
-| 工具 | 参数 | 返回要点 |
-| --- | --- | --- |
-| `boss_dispatch` | `product`、`goal`、`boundary[]`、`acceptance[]`、`workspacePath?`、`branch?`、`taskKey?`、`taskTitle?`、`model?{provider,model}` | `subtaskId`、`sessionId`、`workspaceId`、`workspacePath`、`branch`、`baseline{dirtyFiles,digest}`、`taskKey`、`parentCardId`、`parentCardReused`、`cardId`、`agentPreset`、`mode` |
-| `boss_status` | `subtaskId?`（省略=全部） | 每个子任务 `state`、`lastOutput`（尾 2000 字）、`boundary`、`branchCheck`、`warnings[]`、`questions[]` |
-| `boss_collect` | `subtaskId` | `state`、`report{summary,changedFiles,commands,evidence,artifacts,branch,open}`、`reportSource`、`boundary{checked,added,violations}`、`branchCheck{expected,actual,match}` |
-| `boss_close` | `subtaskId`、`archive?` | `did{turnCancelled,sessionArchived,cardSettled,stoppedPolling}`（如实报告，不假装杀掉会话） |
-| `boss_inbox` | `taskKey?` | `groups[]{taskKey,parentCardId,questions[]}` + `settledOpen[]`（已结算子任务上仍开着的问题，不阻塞调度） |
-| `boss_answer` | `subtaskId`、`answer`、`questionId?` | `delivered`、`state`（答复作为 user message 投进**原会话**，worker 原地继续） |
-| `boss_summary` | `taskKey` | `counts`、每子任务明细、`failures[]`、`pending[]`、`yielded[]`、`readyToClose`、`verdict`、`verdictRule` |
-| `boss_finish` | `taskKey`、`summary?` | `outcome`、`did{parentCardSettled,cardId}`；未就绪时 `not-ready` + 阻塞项 |
-
-### 4.2 子会话侧（worker 用，2 个）
-
-| 工具 | 说明 |
-| --- | --- |
-| `boss_report` | 交回 `{summary, changedFiles[], commands[{cmd,exit,tail}], evidence[], artifacts[], branch, open[]}`。缺字段会被判 `failed`。 |
-| `boss_ask_parent` | `{question, options?, context?}`，落账本、子任务转 `waiting_answer`，**不阻塞它的回合**；`waitingMinutes`（默认 30）无人作答则转 `stalled` 并保留问题。 |
-
-### 4.3 状态机
-
-```
-queued → running → (waiting_answer) → done | failed | blocked | stalled | yielded
-```
-
-- `blocked`：没有可用工区 / 需要人拍板才能继续（与 `failed`＝干了但没过验收 区分）。
-- `stalled`：超过 `stallMinutes`（默认 15）无输出，或反问超时。**不会杀会话**。
-- `yielded`：检测到第三方执行（你在看板手动 run 了子卡），插件让位、不再驱动、也不落终态。
-
-### 4.4 常见失败码
-
-| code | 含义 / 处置 |
-| --- | --- |
-| `workspace-unresolved` | 既没传 `workspacePath`，产品也没配候选表 → 补 `products.<p>.workspaces` |
-| `workspace-blocked` | 候选工区全被占用 → 关掉占用的会话，或换产品/换 `workspacePath` |
-| `workspace-not-registered`（warning，不失败） | 目录没注册成 DSH 工作区 → 子会话能跑但**不会出现在任何工区的会话列表**里 |
-| `not-ready`（boss_finish） | 还有 running/queued/waiting_answer/stalled → 先 answer 或 close |
-| `task-not-found` | `taskKey` 不存在；M0/M1 时代的旧记录没有 taskKey，不能进 summary |
-| `session-create-failed` / `prompt-failed` | 网关侧失败；若判定为网关不可用且 `fallback:"board"` 会改走任务板级联 |
-
----
-
-## 5. 配置项
-
-改 `~/.dsh/profiles/web/cordis.patch.yml` 里 `id: boss-agent` 的 `config` 段，改完 `touch` 该文件热载。
-
-| 键 | 默认 | 作用 |
-| --- | --- | --- |
-| `products.<名字>.workspaces[]` | — | 该产品的工区候选（绝对路径），从前往后选第一个可用 |
-| `products.<名字>.model` | — | 该产品子会话的路由 |
-| `bossModel` | — | 子会话路由兜底 |
-| `stallMinutes` | 15 | 多久无输出判 `stalled` |
-| `waitingMinutes` | 30 | 反问多久没人答判 `stalled`（可小数） |
-| `boardMirror` | true | 是否建父卡/子卡并落终态 |
-| `boundaryCheck` | true | 是否做越界差分 |
-| `guardEnabled` | true | 是否判工区占用（关掉只判存在性并 warning） |
-| `presets` | true | 是否注册 `boss`/`boss-worker` 两个预设并给子会话钉 preset |
-| `fallback` | `"none"` | `"board"`＝网关不可用时改走任务板级联（`mode:"board-fallback"`） |
-
-当前已配的产品键：`AFA`（master/space1/space2/space4/space5）、`CMC`（cmcspace1–5）、`SDK`、`ACF`、`EUREKA`、
-`IDE`、`ATS`、`AAC`、`APM`、`SKYWALKING`、`LOGKEEPER-APISERVER`、`LOGKEEPER-ENGINE`。
-
----
-
-## 6. 任务书怎么写（决定成败的地方）
-
-拆任务只有一条规矩：**一个子任务 = 一个工区 + 一条可判定的完成标准**。按工区拆，不按步骤拆。
-
-| 字段 | 写法 | 反例 |
-| --- | --- | --- |
-| `goal` | 一句说清「在哪个模块做什么 + 默认行为 + 分支要求」 | 「优化一下转账逻辑」 |
-| `boundary` | 具体目录/模块，支持 `afa-parent/afa-svc-*` 这种前缀 | 「别乱改」（等于没给） |
-| `acceptance` | 可执行检查：命令 + 退出码/期望输出 | 「测试通过」 |
-
-四条硬经验：
-
-1. **分支写在 goal 里**。`branch` 参数只用于「记录 + 收尾核对」，真正切分支的是子会话——所以 `goal` 里要写
-   「先切到分支 X 再动手」。同时满足 AFA/CMC 的「不跨空间动手」约定：切动作发生在它自己的工区里。
-2. **子任务之间不要有隐式依赖**。真串行就等前一个 `boss_collect` 之后再派后一个。
-3. **工区占用是硬约束**。同一个工区同一时刻只能有一个子会话；AFA 并发派 3 个任务会自动落到 3 个不同空间。
-4. **写清「不要做什么」**。任务书里已内置红线（不直接问用户、不 `git reset/clean/stash`、不跨库改、不再派 subagent），
-   你的特殊禁令再加一句即可。
-
----
-
-## 7. 六个常用配方
-
-**① 单产品改动**：`boss_dispatch` 一个子任务 → `boss_collect` 看证据 → `boss_finish`。
-
-**② 跨产品并行**：同一 `taskKey`，**一次消息里连发**多个 `boss_dispatch`（不同 `product`），别串行等。
-
-**③ 需要你拍板**：
-```js
-boss_inbox({})                                            // 汇总所有待答 + settledOpen
-boss_answer({ subtaskId, answer: "用 A 方案，别动公共库" })  // 投回原会话
-```
-多个子任务同时提问时，老板会把它们整理成一批问题一次问你，不会三个会话同时弹你。
-
-**④ 串行依赖**：先派 A，`boss_collect` 拿到结论后，再把结论写进 B 的 `goal` 派 B。
-
-**⑤ 卡住/不想等**：
-```js
-boss_close({ subtaskId, archive: false })  // 中断当前回合；archive:true 顺带把会话归档
-```
-注意：被 `boss_close` 打断的子任务会判 `failed`（不是「取消」），因为任务板没有 cancelled 列。
-
-**⑥ 清理残留**：账本/审计里堆了测试记录就 `rm -rf ~/.dsh/boss-agent`（会连证据一起丢）。
-
----
-
-## 8. 你在哪看进度
-
-- **任务板**：父卡（`[boss] <任务名>` 或你给的 `taskTitle`）+ 子卡（钉着工区）。**子卡不要手动 run**——
-  任务板会另开一个会话，与老板驱动的那个双写；插件检测到第三方执行会 `yielded` 让位，但那次级联它拦不住。
-- **目标工区的会话列表**：子任务在那里就是一个普通会话，标题 `[boss] <产品>: <任务摘要>`，点进去可以直接聊。
-- **审计**：`jq -r '[.ts,.event,.subtaskId,.product,.detail]|@tsv' ~/.dsh/boss-agent/audit-*.jsonl | tail -20`
-
----
-
-## 9. 故障排查
-
-| 症状 | 先看什么 | 常见原因 |
-| --- | --- | --- |
-| `workspace-blocked` | `boss_status` 里该产品其它子任务是否仍 running | 同工区已被占；关掉占用的会话再派 |
-| 子会话起来了但工区会话列表里没有 | 派发返回里有没有 `warning: workspace-not-registered` | 目录没注册成 DSH 工作区 |
-| `boss_collect` 一直 `failed / no structured report` | `boss_status` 的 `lastOutput` | 子会话没按格式交 JSON 代码块；用 `boss_answer` 追一句要求它 `boss_report` |
-| 状态卡在 `running` 不动 | `lastOutput` 有没有新内容 | 超过 `stallMinutes` 会转 `stalled`；仍要等就 `boss_answer` 催、不要就 `boss_close` |
-| 子卡出现两条 execution 记录 | 卡的 `executions` | M2 前的旧缺陷（已修）；现由 `settled` 标记保证只落一次 |
-| `boss_finish` 一直 `not-ready` | 返回的 `blocking[]` | 还有 running/stalled/waiting_answer，逐个 answer 或 close |
-| 工区里出现陌生改动 | `boss_collect` 的 `boundary.violations` | 子会话越界；`boundary` 写太宽或没写 |
-| 插件工具不见了 | 新会话再问一次「列出 boss_ 工具」 | 热载失败：`touch` 一次 profile patch，或重启 `dsh web` |
-
----
-
-## 10. FAQ
-
-**Q：用它还是用 subagent？**
-A：活要在**别的工区**落盘、或要**多个产品并行**才用它。只是并行想几个方案 → subagent；就在当前工区改 → 直接改。
-
-**Q：老板会自己改代码吗？**
-A：不会。`boss` 预设不挂载写入/编辑工具，「不写代码」是结构性的，不靠提示词约束。
-
-**Q：子会话能再往下派吗？**
-A：不能。它只有 `boss_report` / `boss_ask_parent`，宿主 8 个工具被 preset 掩码挡住。
-
-**Q：父卡什么时候结束？**
-A：只有 `boss_finish` 能结束它，且必须 `readyToClose=true`。父卡停在 todo 是正常的。
-
-**Q：旧账本能读吗？**
-A：能，version 1 向后兼容；但 M0/M1 时代的记录没有 `taskKey`，进不了 `boss_summary` 分组。
-
-**Q：能配多少个产品？**
-A：任意多个，改 `products` 表即可；工区必须是**已注册的 DSH 工作区**才能在 GUI 里看到其会话。
-
----
-
-## 11. 已知限制（明确不做，别再问）
-
-- 无看板卡片 UI（插件是宿主侧，不渲染前端；信息在 `boss_summary`/`boss_inbox`）。
-- 无并发上限、无 `dependsOn` 依赖编排（串行靠人工 collect 后派）。
-- 让位只到「检测 + 停手」：不抢占、不回滚、不合并被接管卡的结果。
-- 越界差分只到「新增路径」粒度（已脏文件再次改动看不出）。
-- 账本锁是进程内串行队列，非跨进程文件锁（同一台机器同时开两个 Host 会互相覆盖）。
-- 板载通道（`fallback:"board"`）拿不到结构化回报——任务板不存回报，`boss_collect` 只给卡状态与执行记录。
+同时派多少任务没有上限控制；任务之间的依赖要你自己串（等前一个结果再派下一个）；
+父卡不会自动收尾（必须你说收尾）；看板上没有专门的卡片界面（进度看汇报）。
