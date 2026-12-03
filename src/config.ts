@@ -47,6 +47,14 @@ export interface BossAgentConfig {
    * few seconds) — a real deployment leaves it at 30.
    */
   readonly waitingMinutes?: number
+  /**
+   * Execution channel for a dispatch.
+   *   - `none` (default): the plugin creates the child session itself.
+   *   - `board`: the plugin never creates a session; the child card is executed by
+   *     the task board's own cascade (`task_board_run`), and status/collect read
+   *     the CARD instead of a session. Used when the gateway is unusable.
+   */
+  readonly fallback?: 'none' | 'board'
 }
 
 /** Stall window used when the row does not configure one. */
@@ -95,6 +103,13 @@ export function readStallMinutes(config: BossAgentConfig | undefined): number {
 /** Read the boss-level default route. */
 export function readBossModel(config: BossAgentConfig | undefined): ModelRoute | undefined {
   return readRoute(config?.bossModel)
+}
+
+/** Read the execution channel; anything unrecognised means the normal session path. */
+export function readFallback(config: BossAgentConfig | undefined): 'none' | 'board' {
+  const raw = plain<unknown>(config?.fallback)
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  return value === 'board' ? 'board' : 'none'
 }
 
 /** Waiting window used when the row does not configure one. */

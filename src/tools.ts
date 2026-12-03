@@ -10,7 +10,8 @@
 import { join } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { BossAgentConfig, ModelRoute } from './config.ts'
-import { readBossModel, readProduct, readStallMinutes, readSwitch, readWaitingMinutes } from './config.ts'
+import { readBossModel, readFallback, readProduct, readStallMinutes, readSwitch, readWaitingMinutes } from './config.ts'
+import { appendAudit } from './audit.ts'
 import { turnClosed, type BossGateway, type SessionEvent } from './gateway.ts'
 import { readAuditFile, readLedgerSerialized, updateLedger, writeAuditFile, type BossLedger, type BossTaskRecord, type CloseRecord, type SubtaskBaseline, type SubtaskRecord, type SubtaskState } from './ledger.ts'
 import { expireWaiting, openQuestions, questionView } from './questions.ts'
@@ -29,6 +30,7 @@ export const BOSS_TOOL_NAMES = [
   'boss_answer',
   'boss_inbox',
   'boss_summary',
+  'boss_finish',
 ] as const
 
 /** Unconstrained JSON the tools return (their output schema is the JSON node). */
@@ -169,6 +171,82 @@ async function resolveRegistration(
     return {
       warning: 'workspace-lookup-failed: could not read the workspace registry (' + messageOf(error) + '), so the child session is created with cwd and is NOT listed under any workspace in the GUI.',
     }
+  }
+}
+
+/**
+ * Whether one gateway error means "this deployment has no usable gateway".
+ *
+ * Only these degrade a dispatch to the board channel. A session/conflict or a
+ * workspace-attach refusal is a business answer about THIS dispatch and keeps its
+ * own handling — swallowing those as "gateway down" would hide a real bug.
+ */
+function isGatewayUnavailable(error: unknown): boolean {
+  const code = String((error as { code?: unknown } | null)?.code ?? '')
+  const haystack = (code + ' ' + messageOf(error)).toLowerCase()
+  return [
+    'service-unavailable',
+    'method-unavailable',
+    'invocation-unavailable',
+    'context-unavailable',
+    'definition-unavailable',
+    'lookup-unavailable',
+    'uplink-overflow',
+    'peer-disposed',
+    'econnrefused',
+    'econnreset',
+    'not available',
+    'timed out',
+  ].some(needle => haystack.includes(needle))
+}
+
+/** What one board-driven card says about its subtask. */
+interface CardFacts {
+  ok: boolean
+  cardStatus?: string
+  /** Mapped subtask state: the board's column, not a session's turn. */
+  state?: SubtaskState
+  executions?: Array<{ result?: string; initiatedBy?: string; external?: boolean; sessionId?: string }>
+  note?: string
+}
+
+/**
+ * Read a `board-fallback` subtask's card.
+ *
+ * In that mode the board executes the card with its OWN session, so this plugin
+ * has no session to read and must not pretend otherwise: the column and the
+ * execution records are the whole truth. The mapping is deliberately coarse —
+ * `todo`/`backlog` mean "not started yet", `running` means somebody is working,
+ * and the terminal columns are terminal.
+ * @param deps - tool dependencies.
+ * @param exec - the calling tool's run context.
+ * @param record - the ledger record.
+ * @returns the card facts, or a note explaining why there are none.
+ */
+async function boardFacts(deps: BossToolDeps, exec: unknown, record: SubtaskRecord): Promise<CardFacts> {
+  if (record.cardId === undefined || record.cardId === '') return { ok: false, note: 'board-fallback subtask has no card id, so its state cannot be read' }
+  const card = await deps.board().readCard(exec, record.cardId) as
+    | { ok?: unknown; task?: { status?: string; executions?: Array<Record<string, unknown>> } }
+    | undefined
+  if (card === undefined || card.task === undefined) return { ok: false, note: 'the subtask card ' + record.cardId + ' could not be read' }
+  const status = typeof card.task.status === 'string' ? card.task.status : ''
+  const mapped: SubtaskState = status === 'done' || status === 'verified'
+    ? 'done'
+    : status === 'failed'
+      ? 'failed'
+      : status === 'running'
+        ? 'running'
+        : 'queued'
+  return {
+    ok: true,
+    cardStatus: status,
+    state: mapped,
+    executions: (card.task.executions ?? []).map(execution => ({
+      ...(typeof execution.result === 'string' ? { result: execution.result } : {}),
+      ...(typeof execution.initiatedBy === 'string' ? { initiatedBy: execution.initiatedBy } : {}),
+      ...(execution.external === true ? { external: true } : {}),
+      ...(typeof execution.sessionId === 'string' ? { sessionId: execution.sessionId } : {}),
+    })),
   }
 }
 
@@ -333,6 +411,7 @@ export function buildBossTools(deps: BossToolDeps): ToolDefinition[] {
     buildAnswerTool(deps),
     buildInboxTool(deps),
     buildSummaryTool(deps),
+    buildFinishTool(deps),
   ]
 }
 
@@ -371,6 +450,33 @@ async function refreshLedger(
       }
     })
   }
+  // Board-driven records have no session to read: their truth is the CARD column.
+  // Refreshing them here means summary/finish see the same state boss_status does,
+  // instead of a board task that can never become closable until somebody happens
+  // to call boss_status first.
+  const boardUpdates: Array<{ id: string; fromState: SubtaskState; state: SubtaskState }> = []
+  for (const [id, record] of Object.entries(ledger.subtasks ?? {})) {
+    if (record?.mode !== 'board-fallback') continue
+    if (record.yielded !== undefined || record.closed !== undefined) continue
+    const facts = await boardFacts(deps, exec, record).catch(() => undefined)
+    if (facts?.state === undefined || facts.state === record.state) continue
+    boardUpdates.push({ id, fromState: record.state, state: facts.state })
+  }
+  if (boardUpdates.length > 0) {
+    await updateLedger(deps.ledgerPath(), current => {
+      for (const entry of boardUpdates) {
+        const target = current.subtasks[entry.id]
+        if (target === undefined || target.state !== entry.fromState) continue
+        target.state = entry.state
+        target.lastActivityAt = Date.now()
+      }
+    })
+    for (const entry of boardUpdates) {
+      const record = ledger.subtasks[entry.id]
+      if (record !== undefined) record.state = entry.state
+    }
+  }
+
   return { ledger, flipped, yielded: found.marked, notes: found.notes }
 }
 
@@ -396,6 +502,9 @@ async function markTakeovers(
     if (record === undefined) continue
     if (record.yielded !== undefined) continue
     if (record.state === 'done' || record.state === 'failed' || record.state === 'blocked') continue
+    // A board-fallback subtask is executed BY the board; its execution records are
+    // the intended owner, not a takeover.
+    if (record.mode === 'board-fallback') continue
     const found = await detectTakeover(deps.board(), exec, record)
     if (found.error !== undefined) {
       notes.push(subtaskId + ': ' + found.error)
@@ -406,6 +515,16 @@ async function markTakeovers(
       record.state = 'yielded'
       record.lastActivityAt = found.yielded.at
       marked.push(subtaskId)
+      void appendAudit(deps.auditDir(), 'takeover', {
+        subtaskId,
+        ...(record.taskKey === undefined ? {} : { taskKey: record.taskKey }),
+        product: record.product,
+        workspacePath: record.workspacePath,
+        sessionId: record.sessionId,
+        ...(record.cardId === undefined ? {} : { cardId: record.cardId }),
+        actor: found.yielded.by,
+        detail: found.yielded,
+      })
     }
   }
   return { marked, notes }
@@ -487,8 +606,31 @@ function buildDispatchTool(deps: BossToolDeps): ToolDefinition {
       const baselineState = await readGitState(workspacePath)
       const branch = branchArg !== '' ? branchArg : baselineState.branch
 
-      const gateway = deps.gateway()
-      const registration = await resolveRegistration(gateway, workspacePath)
+      // ---- execution channel ----------------------------------------------
+      // `fallback: "board"` means this deployment has no usable gateway by design
+      // (or the operator wants the board to own execution). A gateway that is
+      // missing or refuses to start is the same situation discovered at runtime,
+      // so it degrades the SAME way — and says so.
+      const fallback = readFallback(config)
+      let gateway: BossGateway | undefined
+      let gatewayReason: string | undefined
+      if (fallback !== 'board') {
+        try {
+          gateway = deps.gateway()
+        } catch (error) {
+          gatewayReason = messageOf(error)
+        }
+      }
+      const autoFallback = fallback !== 'board' && gateway === undefined
+      const boardMode = fallback === 'board' || autoFallback
+      if (autoFallback) {
+        warnings.push('gateway-unavailable: ' + (gatewayReason ?? 'the gateway service is not available') + ' — falling back to the task board (mode board-fallback)')
+        void appendAudit(deps.auditDir(), 'fallback', { product, workspacePath, taskKey: '', mode: 'board-fallback', actor: 'boss-agent', detail: { reason: gatewayReason } })
+      }
+      if (boardMode && !readSwitch(config, 'boardMirror')) {
+        return refused('fallback-needs-board', 'fallback=board needs boardMirror: without the task board there is no channel left to execute this subtask', { fallback, boardMirror: false })
+      }
+      const registration = gateway === undefined ? {} : await resolveRegistration(gateway, workspacePath)
       if (registration.warning !== undefined) warnings.push(registration.warning)
       const workspaceId = registration.workspaceId ?? chosen.workspaceId
 
@@ -609,6 +751,101 @@ function buildDispatchTool(deps: BossToolDeps): ToolDefinition {
         })
       }
 
+      /**
+       * Finish this dispatch on the board channel: the board executes the card and
+       * this plugin never creates a session. Reached three ways — configured
+       * `fallback: "board"`, a gateway service that is missing at pre-flight, or a
+       * gateway that fails at create time — and every one of them says which.
+       */
+      const finishOnBoard = async (reason: string): Promise<Json> => {
+        const run = cardId === undefined
+          ? { ok: false, warning: 'fallback-without-card: the task board refused to create the subtask card, so there is nothing to execute' }
+          : await deps.board().runCard(exec, cardId)
+        if (run.warning !== undefined) warnings.push(run.warning)
+        const record: SubtaskRecord = {
+          product,
+          goal,
+          workspacePath,
+          workspaceId: workspaceId ?? '',
+          branch,
+          sessionId: '',
+          state: run.ok ? 'running' : 'blocked',
+          createdAt: now,
+          lastActivityAt: now,
+          baseline,
+          result: run.ok ? {} : { reason: run.warning ?? 'the board refused to run the card' },
+          prompt,
+          taskKey,
+          mode: 'board-fallback',
+          ...(parentCardId === undefined ? {} : { parentCardId }),
+          ...(cardId === undefined ? {} : { cardId }),
+          ...(boundary.length === 0 ? {} : { boundary }),
+          ...(warnings.length === 0 ? {} : { warnings }),
+        }
+        await updateLedger(deps.ledgerPath(), ledger => {
+          ledger.subtasks[subtaskId] = record
+          const existing = ledger.tasks?.[taskKey]
+          ledger.tasks = ledger.tasks ?? {}
+          ledger.tasks[taskKey] = {
+            taskKey,
+            title: existing?.title ?? (taskTitle !== '' ? taskTitle : '[boss] ' + product + ': ' + goalHead(goal, 40) + '（整体任务）'),
+            goal: existing?.goal ?? goal,
+            product: existing?.product ?? product,
+            ...(parentCardId === undefined
+              ? (existing?.parentCardId === undefined ? {} : { parentCardId: existing.parentCardId })
+              : { parentCardId }),
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+            subtaskIds: [...(existing?.subtaskIds ?? []), subtaskId],
+          }
+        })
+        void appendAudit(deps.auditDir(), 'dispatch', {
+          subtaskId,
+          taskKey,
+          product,
+          workspacePath,
+          cardId,
+          actor: 'boss-agent',
+          mode: 'board-fallback',
+          detail: { reason, boardRun: run.ok, warnings },
+        })
+        if (reason !== 'configured fallback=board') warnings.unshift('board-fallback: ' + reason)
+        // The runtime degrade is exactly the case an operator must be able to
+        // find afterwards, so it gets its own audit line whichever way it happened.
+        if (reason !== 'configured fallback=board') {
+          void appendAudit(deps.auditDir(), 'fallback', {
+            product,
+            workspacePath,
+            actor: 'boss-agent',
+            mode: 'board-fallback',
+            detail: { reason },
+          })
+        }
+        return json({
+          ok: run.ok,
+          mode: 'board-fallback',
+          subtaskId,
+          sessionId: '',
+          workspaceId: workspaceId ?? '',
+          workspacePath,
+          branch,
+          baseline: { dirtyFiles: baseline.dirtyFiles, digest: baseline.digest, sample: baseline.sample },
+          taskKey,
+          ...(parentCardId === undefined ? {} : { parentCardId }),
+          ...(cardId === undefined ? {} : { cardId }),
+          ...(warnings.length === 0 ? {} : { warning: warnings.join(' | ') }),
+          note: run.ok
+            ? 'The task board executes this card with its own cascade. No session was created by dsh-boss-agent; read it with boss_status/boss_collect, which read the card.'
+            : 'The card exists but the board refused to run it; see warning.',
+        })
+      }
+
+      if (boardMode) {
+        return await finishOnBoard(autoFallback
+          ? 'gateway-unavailable: ' + (gatewayReason ?? 'the gateway service is not available')
+          : 'configured fallback=board')
+      }
+
       const presetId = readSwitch(config, 'presets') ? deps.presetIds()?.worker : undefined
 
       let sessionId: string
@@ -634,6 +871,9 @@ function buildDispatchTool(deps: BossToolDeps): ToolDefinition {
           retryError = caught
         }
         if (!retried) {
+          if (isGatewayUnavailable(error) || isGatewayUnavailable(retryError)) {
+            return await finishOnBoard('gateway-unavailable-at-create: ' + messageOf(isGatewayUnavailable(error) ? error : retryError))
+          }
           if (effectiveWorkspaceId === undefined) {
             const reason = messageOf(presetId === undefined ? error : retryError)
             // A card exists by now, so it must not be left sitting in todo as if
@@ -670,6 +910,7 @@ function buildDispatchTool(deps: BossToolDeps): ToolDefinition {
         result: {},
         prompt,
         taskKey,
+        mode: 'session',
         ...(parentCardId === undefined ? {} : { parentCardId }),
         ...(cardId === undefined ? {} : { cardId }),
         ...(boundary.length === 0 ? {} : { boundary }),
@@ -715,8 +956,20 @@ function buildDispatchTool(deps: BossToolDeps): ToolDefinition {
         return refused('prompt-failed', reason, { subtaskId, sessionId, workspacePath, workspaceId: effectiveWorkspaceId ?? '', warning: warnings.join(' | ') })
       }
 
+      void appendAudit(deps.auditDir(), 'dispatch', {
+        subtaskId,
+        taskKey,
+        product,
+        workspacePath,
+        sessionId,
+        ...(cardId === undefined ? {} : { cardId }),
+        actor: 'boss-agent',
+        mode: 'session',
+        detail: { agentPreset: presetUsed ? presetId : undefined, branch, warnings },
+      })
       return json({
         ok: true,
+        mode: 'session',
         subtaskId,
         sessionId,
         workspaceId: effectiveWorkspaceId ?? '',
@@ -773,6 +1026,27 @@ function buildStatusTool(deps: BossToolDeps): ToolDefinition {
         let lastOutput = ''
         let note: string | undefined
         let events: SessionEvent[] = []
+        if (record.mode === 'board-fallback') {
+          // No session exists in this mode. Reading one would invent an owner.
+          const facts = await boardFacts(deps, exec, record)
+          if (facts.state !== undefined && facts.state !== record.state) {
+            refreshed.push({ id, fromState: record.state, state: facts.state, lastActivityAt: record.lastActivityAt })
+          }
+          const verification = await verifySubtask(deps, id, record).catch(() => ({ warnings: ['verification-failed'] } as Verification))
+          rows.push({
+            ...subtaskView(id, record),
+            mode: 'board-fallback',
+            state: facts.state ?? record.state,
+            cardStatus: facts.cardStatus ?? null,
+            executions: facts.executions ?? [],
+            lastOutput: '',
+            note: facts.ok ? 'board-driven card: the board executes it with its own session, so there is no output here' : (facts.note ?? 'card unreadable'),
+            ...(verification.boundary === undefined ? {} : { boundary: verification.boundary }),
+            ...(verification.branch === undefined ? {} : { branchCheck: verification.branch }),
+            ...(verification.warnings.length === 0 ? {} : { warnings: verification.warnings }),
+          })
+          continue
+        }
         try {
           events = await gateway.recentEvents(record.sessionId)
           const text = await gateway.lastAssistantText(record.sessionId).catch(() => '')
@@ -863,6 +1137,33 @@ function buildCollectTool(deps: BossToolDeps): ToolDefinition {
           note: 'another party executed this subtask card, so the boss agent stands down and does not settle it',
         })
       }
+      if (record.mode === 'board-fallback') {
+        // The board ran the card; it also owns the settlement. Read, never settle.
+        const facts = await boardFacts(deps, exec, record)
+        const verification = await verifySubtask(deps, subtaskId, record)
+        void appendAudit(deps.auditDir(), 'collect', {
+          subtaskId,
+          ...(record.taskKey === undefined ? {} : { taskKey: record.taskKey }),
+          product: record.product,
+          workspacePath: record.workspacePath,
+          ...(record.cardId === undefined ? {} : { cardId: record.cardId }),
+          actor: 'boss-agent',
+          mode: 'board-fallback',
+          detail: { cardStatus: facts.cardStatus ?? null },
+        })
+        return json({
+          state: facts.state === 'done' ? 'done' : facts.state === 'failed' ? 'failed' : 'running',
+          mode: 'board-fallback',
+          subtaskId,
+          cardStatus: facts.cardStatus ?? null,
+          executions: facts.executions ?? [],
+          note: 'board-driven card: there is no boss-driven session and no structured report here; the board holds the run record',
+          ...(facts.note === undefined ? {} : { cardNote: facts.note }),
+          ...(verification.boundary === undefined ? {} : { boundary: verification.boundary }),
+          ...(verification.branch === undefined ? {} : { branchCheck: verification.branch }),
+          ...(verification.warnings.length === 0 ? {} : { warnings: verification.warnings }),
+        })
+      }
       let text = ''
       try {
         text = await deps.gateway().lastAssistantText(record.sessionId)
@@ -948,6 +1249,47 @@ function buildCloseTool(deps: BossToolDeps): ToolDefinition {
       const record = ledger.subtasks[subtaskId]
       if (record === undefined) return refused('subtask-not-found', 'no subtask with id ' + subtaskId)
       const warnings: string[] = []
+      if (record.mode === 'board-fallback') {
+        // Nothing of ours to cancel: the board opened the session and owns the
+        // card. Closing here means "stop polling this subtask", said out loud.
+        const facts = await boardFacts(deps, exec, record)
+        const closed: CloseRecord = {
+          at: Date.now(),
+          cancelled: false,
+          archived: false,
+          reason: 'board-fallback: dsh-boss-agent owns no session for this card, so nothing was cancelled and nothing was archived',
+        }
+        if (archiveWanted) warnings.push('archive-skipped: the fallback channel has no session of ours to archive; the board owns it')
+        await updateLedger(deps.ledgerPath(), current => {
+          const target = current.subtasks[subtaskId]
+          if (target === undefined) return
+          target.closed = closed
+          target.lastActivityAt = closed.at
+          if (facts.state !== undefined) target.state = facts.state
+        })
+        void appendAudit(deps.auditDir(), 'close', {
+          subtaskId,
+          ...(record.taskKey === undefined ? {} : { taskKey: record.taskKey }),
+          product: record.product,
+          workspacePath: record.workspacePath,
+          ...(record.cardId === undefined ? {} : { cardId: record.cardId }),
+          actor: 'boss-agent',
+          mode: 'board-fallback',
+          detail: { cardStatus: facts.cardStatus ?? null, warnings },
+        })
+        return json({
+          ok: true,
+          mode: 'board-fallback',
+          subtaskId,
+          sessionId: '',
+          state: facts.state ?? record.state,
+          cardStatus: facts.cardStatus ?? null,
+          did: { turnCancelled: false, sessionArchived: false, cardSettled: false, stoppedPolling: true },
+          ...(record.cardId === undefined ? {} : { cardId: record.cardId }),
+          ...(warnings.length === 0 ? {} : { warnings }),
+          note: 'board-driven card: this plugin only stopped tracking it; the board still owns the run and its terminal state.',
+        })
+      }
       const gateway = deps.gateway()
 
       let cancelled = false
@@ -996,6 +1338,17 @@ function buildCloseTool(deps: BossToolDeps): ToolDefinition {
         if (settled.settled) target.settled = { at: closed.at, outcome, ...(record.cardId === undefined ? {} : { cardId: record.cardId }) }
       })
 
+      void appendAudit(deps.auditDir(), 'close', {
+        subtaskId,
+        ...(record.taskKey === undefined ? {} : { taskKey: record.taskKey }),
+        product: record.product,
+        workspacePath: record.workspacePath,
+        sessionId: record.sessionId,
+        ...(record.cardId === undefined ? {} : { cardId: record.cardId }),
+        actor: 'boss-agent',
+        mode: record.mode ?? 'session',
+        detail: { cancelled, archived, cardSettled: settled.settled, warnings },
+      })
       return json({
         ok: true,
         subtaskId,
@@ -1082,6 +1435,16 @@ function buildAnswerTool(deps: BossToolDeps): ToolDefinition {
         record2.state = 'running'
         record2.lastActivityAt = now
       })
+      void appendAudit(deps.auditDir(), 'answer', {
+        subtaskId,
+        ...(record.taskKey === undefined ? {} : { taskKey: record.taskKey }),
+        product: record.product,
+        workspacePath: record.workspacePath,
+        sessionId: record.sessionId,
+        ...(record.cardId === undefined ? {} : { cardId: record.cardId }),
+        actor: 'boss-agent',
+        detail: { questionId: target.id, question: target.text, answer },
+      })
       return json({
         ok: true,
         subtaskId,
@@ -1113,15 +1476,29 @@ function buildInboxTool(deps: BossToolDeps): ToolDefinition {
       const refresh = await refreshLedger(deps, exec)
       const now = Date.now()
       const groups = new Map<string, { taskKey: string; parentCardId?: string; questions: Record<string, unknown>[] }>()
+      // A question can OUTLIVE its subtask: a worker asks, then reports without
+      // waiting for the answer, and the record is terminal while the question is
+      // still open. Those never block scheduling, but dropping them silently is
+      // how a real question dies — so they are listed separately.
+      const settledOpen: Record<string, unknown>[] = []
       let total = 0
       for (const [subtaskId, record] of Object.entries(refresh.ledger.subtasks ?? {})) {
         if (record === undefined) continue
-        if (record.state !== 'waiting_answer' && record.state !== 'stalled') continue
-        if (record.state === 'stalled' && openQuestions(record).length === 0) continue
         const open = openQuestions(record)
         if (open.length === 0) continue
         const key = record.taskKey ?? ''
         if (wanted !== '' && key !== wanted) continue
+        const waiting = record.state === 'waiting_answer' || record.state === 'stalled'
+        if (!waiting) {
+          for (const question of open) {
+            settledOpen.push({
+              ...(questionView(subtaskId, record, question, now) as unknown as Record<string, unknown>),
+              subtaskState: record.state,
+              blocksScheduling: false,
+            })
+          }
+          continue
+        }
         const task = key === '' ? undefined : refresh.ledger.tasks?.[key]
         const group = groups.get(key) ?? {
           taskKey: key === '' ? '(no taskKey)' : key,
@@ -1134,15 +1511,21 @@ function buildInboxTool(deps: BossToolDeps): ToolDefinition {
         }
         groups.set(key, group)
       }
+      const settledOpenCount = settledOpen.length
       return json({
         ok: true,
         count: total,
-        waitingSubtasks: [...groups.values()].reduce((sum, group) => sum + group.questions.length, 0),
+        waitingSubtasks: total,
         groups: [...groups.values()],
+        settledOpen,
+        settledOpenCount,
         ...(refresh.flipped.length === 0 ? {} : { waitingExpired: refresh.flipped }),
-        note: total === 0
-          ? 'nothing is waiting on an answer'
-          : 'batch these into one message to the human, then answer each with boss_answer',
+        note: [
+          total === 0 ? 'no subtask is waiting on an answer' : 'batch these into one message to the human, then answer each with boss_answer',
+          settledOpenCount === 0
+            ? ''
+            : '; ' + settledOpenCount + ' more question(s) belong to subtasks that already reported (settledOpen): they do NOT block scheduling, but the worker asked and never got an answer — decide whether to answer them (boss_answer still works) or record why not',
+        ].filter(part => part !== '').join(''),
       })
     },
   })
@@ -1239,6 +1622,107 @@ function buildSummaryTool(deps: BossToolDeps): ToolDefinition {
         verdictRule: VERDICT_RULE,
         ...(refresh.flipped.length === 0 ? {} : { waitingExpired: refresh.flipped }),
         ...(refresh.yielded.length === 0 ? {} : { newlyYielded: refresh.yielded }),
+      })
+    },
+  })
+}
+
+function buildFinishTool(deps: BossToolDeps): ToolDefinition {
+  return defineTool({
+    name: 'boss_finish',
+    description: [
+      'Close out a whole boss task: settles the PARENT card through the board external-outcome channel, using the same readyToClose rule boss_summary reports.',
+      'Refuses with not-ready (and lists the blocking subtasks) while anything is running / queued / waiting_answer / stalled — it will not close a task that is still moving.',
+      'The parent settles succeeded only when no subtask is failed or blocked; otherwise it settles failed and the failure digest goes into the recorded summary.',
+      'Returns { ok, taskKey, outcome, counts, did:{ parentCardSettled, cardId }, failures[] }. Subtask cards are settled by boss_collect / boss_report, not here.',
+    ].join(' '),
+    parameters: {
+      taskKey: { type: 'string', required: true, description: 'The boss task to close (the taskKey boss_dispatch returned).' },
+      summary: { type: 'string', description: 'What to record on the parent card. Omitted: a composed digest of counts and failures.' },
+    },
+    output: { schema: { type: 'json' }, render: renderJson },
+    async execute(args, exec) {
+      const taskKey = String(args.taskKey ?? '').trim()
+      if (taskKey === '') return refused('invalid-argument', 'taskKey must not be empty')
+      const refresh = await refreshLedger(deps, exec)
+      const ledger = refresh.ledger
+      const task: BossTaskRecord | undefined = ledger.tasks?.[taskKey]
+      const ids = task?.subtaskIds?.filter(id => ledger.subtasks[id] !== undefined)
+        ?? Object.entries(ledger.subtasks ?? {}).filter(([, record]) => record?.taskKey === taskKey).map(([id]) => id)
+      if (ids.length === 0) return refused('task-not-found', 'no subtask belongs to boss task ' + taskKey, { taskKey })
+
+      const counts: Record<string, number> = { done: 0, failed: 0, blocked: 0, stalled: 0, waiting_answer: 0, running: 0, queued: 0, yielded: 0 }
+      const blocking: Array<{ subtaskId: string; product: string; state: string }> = []
+      const failures: Array<{ subtaskId: string; product: string; state: string; reason: string }> = []
+      const BLOCKING = ['running', 'queued', 'waiting_answer', 'stalled']
+      for (const id of ids) {
+        const record = ledger.subtasks[id]
+        if (record === undefined) continue
+        counts[record.state] = (counts[record.state] ?? 0) + 1
+        if (BLOCKING.includes(record.state)) blocking.push({ subtaskId: id, product: record.product, state: record.state })
+        if (record.state === 'failed' || record.state === 'blocked') {
+          const report = record.result ?? {}
+          failures.push({
+            subtaskId: id,
+            product: record.product,
+            state: record.state,
+            reason: typeof report.reason === 'string' ? report.reason : 'no structured report',
+          })
+        }
+      }
+      if (blocking.length > 0) {
+        return refused('not-ready', 'this task still has ' + blocking.length + ' subtask(s) in progress or waiting: ' + blocking.map(item => item.product + '=' + item.state).join(', '), {
+          taskKey,
+          counts,
+          blocking,
+          hint: 'answer or close each of them first (boss_answer / boss_close), then call boss_finish again',
+        })
+      }
+
+      const outcome: 'succeeded' | 'failed' = failures.length === 0 ? 'succeeded' : 'failed'
+      const composed = 'boss task ' + taskKey + ': ' + ids.length + ' 个子任务，done ' + counts.done + ' / failed ' + counts.failed + ' / blocked ' + counts.blocked + ' / yielded ' + counts.yielded
+        + (failures.length === 0 ? '' : '；失败项：' + failures.map(item => item.product + '(' + item.reason + ')').join('; '))
+      const summaryText = (typeof args.summary === 'string' ? args.summary.trim() : '') !== ''
+        ? String(args.summary).trim()
+        : composed
+
+      let parentCardSettled = false
+      let boardWarning: string | undefined
+      const parentCardId = task?.parentCardId
+      if (readSwitch(deps.config(), 'boardMirror') && parentCardId !== undefined && parentCardId !== '') {
+        const write = await deps.board().recordOutcome(exec, parentCardId, outcome, summaryText.slice(0, 400))
+        parentCardSettled = write.ok
+        if (!write.ok) boardWarning = write.warning
+      } else {
+        boardWarning = 'no-parent-card: this task has no parent card (boardMirror off, or the card could not be created), so only the ledger records the finish'
+      }
+
+      await updateLedger(deps.ledgerPath(), current => {
+        const target = current.tasks?.[taskKey]
+        if (target === undefined) return
+        target.finished = { at: Date.now(), outcome, ...(parentCardId === undefined ? {} : { cardId: parentCardId }), summary: summaryText }
+        target.updatedAt = Date.now()
+      })
+      void appendAudit(deps.auditDir(), 'finish', {
+        taskKey,
+        actor: 'boss-agent',
+        ...(parentCardId === undefined ? {} : { cardId: parentCardId }),
+        detail: { outcome, counts, failures, parentCardSettled, summary: summaryText },
+      })
+
+      return json({
+        ok: true,
+        taskKey,
+        outcome,
+        counts,
+        did: { parentCardSettled, ...(parentCardId === undefined ? {} : { cardId: parentCardId }) },
+        failures,
+        yielded: ids.filter(id => ledger.subtasks[id]?.state === 'yielded'),
+        summary: summaryText,
+        ...(boardWarning === undefined ? {} : { boardWarning }),
+        ...(counts.done + counts.failed + counts.blocked + counts.yielded === ids.length
+          ? {}
+          : { note: 'some subtasks were neither done nor failed; the counts above are the whole truth' }),
       })
     },
   })

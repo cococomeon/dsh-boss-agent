@@ -105,6 +105,13 @@ export interface SubtaskRecord {
   closed?: CloseRecord
   /** The boss task this subtask belongs to (M2; absent on M0/M1 records). */
   taskKey?: string
+  /**
+   * Who executes this subtask (M3): `session` means the plugin created the child
+   * session and drives it; `board-fallback` means the task board's cascade owns
+   * the card and this plugin only reads it. Absent on M0/M1/M2 records, which were
+   * all session mode.
+   */
+  mode?: 'session' | 'board-fallback'
   /** Which channel wrote {@link result} (M2; absent on records collected before it). */
   reportChannel?: 'boss_report' | 'reply-json-block'
   /** Questions raised through boss_ask_parent (M2). */
@@ -132,6 +139,8 @@ export interface BossTaskRecord {
   createdAt: number
   updatedAt: number
   subtaskIds: string[]
+  /** Set by boss_finish once the parent card is settled (M3). */
+  finished?: { at: number; outcome: 'succeeded' | 'failed'; cardId?: string; summary: string }
 }
 
 /** The whole ledger document. */

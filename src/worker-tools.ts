@@ -19,6 +19,7 @@ import type { BoardBridge } from './board.ts'
 import type { BossGateway } from './gateway.ts'
 import { readLedgerSerialized, updateLedger } from './ledger.ts'
 import { newQuestion, subtaskBySession } from './questions.ts'
+import { appendAudit } from './audit.ts'
 
 /** Plugin name (the loader row's module identity). */
 export const name = '@linxin666/dsh-boss-agent/worker-tools'
@@ -40,6 +41,8 @@ export interface BossAgentHostFace {
    * boss_report into a throw after its ledger write.
    */
   board: BoardBridge | (() => BoardBridge)
+  /** Absolute audit directory; omitted when the host row did not publish one. */
+  auditDir?: string
 }
 
 /** Resolve the board bridge whichever way the host published it. */
@@ -238,6 +241,15 @@ function buildReportTool(deps: WorkerToolDeps): ToolDefinition {
           boardWarning = 'board-settle-failed: ' + messageOf(error) + ' (the report itself is stored)'
         }
       }
+      if (resolved.host.auditDir !== undefined) {
+        void appendAudit(resolved.host.auditDir, 'report', {
+          subtaskId: resolved.subtaskId,
+          ...(cardId === undefined ? {} : { cardId }),
+          sessionId: resolved.sessionId,
+          actor: 'boss-worker',
+          detail: { summary, cardSettled, reportChannel: 'boss_report' },
+        })
+      }
       return json({
         ok: true,
         subtaskId: resolved.subtaskId,
@@ -296,6 +308,14 @@ function buildAskTool(deps: WorkerToolDeps): ToolDefinition {
           '请把它写进回报的 open 字段，或重新调用 boss_ask_parent。问题原文：\n' + text,
         ).catch(() => undefined)
         return refused('ledger-write-failed', reason, { question: text, deliveredAsMessage: true })
+      }
+      if (resolved.host.auditDir !== undefined) {
+        void appendAudit(resolved.host.auditDir, 'ask', {
+          subtaskId: resolved.subtaskId,
+          sessionId: resolved.sessionId,
+          actor: 'boss-worker',
+          detail: { questionId: question.id, question: text, options: question.options, context: question.context },
+        })
       }
       return json({
         ok: true,

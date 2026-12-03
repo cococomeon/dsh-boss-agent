@@ -187,6 +187,35 @@ export class BoardBridge {
     }
   }
 
+  /**
+   * Execute one card through the board's OWN cascade (`task_board_run`).
+   *
+   * This is the fallback channel: with no usable gateway the plugin cannot create
+   * a child session, so it hands the card to the board and stops being the
+   * executor. The board then opens the session, and every later read comes from
+   * the CARD, never from a session this plugin pretends to own.
+   * @param exec - the calling tool's run context.
+   * @param cardId - the card to execute.
+   * @returns whether the board accepted the run, with its reason when it did not.
+   */
+  async runCard(exec: unknown, cardId: string): Promise<BoardWrite> {
+    const tool = this.tool('task_board_run')
+    if (tool === undefined) {
+      return { ok: false, warning: 'board-unavailable: task_board_run is not registered, so the fallback channel cannot execute card ' + cardId }
+    }
+    try {
+      const value = boardValue(await tool.execute({ taskId: cardId }, exec))
+      if (value.ok) return { ok: true, cardId, detail: value.task }
+      return {
+        ok: false,
+        warning: 'board-run-refused: ' + (value.code ?? 'unknown') + ': ' + (value.message ?? 'the board refused to run the card'),
+        detail: value,
+      }
+    } catch (error) {
+      return { ok: false, warning: 'board-run-failed: ' + messageOf(error) }
+    }
+  }
+
   /** Read one card back, so a caller can prove what the board holds. */
   async readCard(exec: unknown, cardId: string): Promise<unknown> {
     const tool = this.tool('task_board_get')

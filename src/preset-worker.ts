@@ -40,6 +40,7 @@ const DENIED = [
   'boss_answer',
   'boss_inbox',
   'boss_summary',
+  'boss_finish',
 ]
 
 /** Audit file recording which session the mask was installed for. */

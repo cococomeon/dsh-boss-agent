@@ -1,4 +1,4 @@
-# dsh-boss-agent — M2（跨产品并行 + 反问通道）
+# dsh-boss-agent — M3（收尾：降级通道、审计、收尾判定、skill）
 
 让一个「boss」会话把任务派到**另一个工作区**：先判占用、拍基线快照、在任务板上建父卡/子卡，再在那儿新建
 一个真实 DSH 会话（用 `boss-worker` preset 组合）塞进自包含任务书；之后回读输出、做越界/分支差分、把卡
@@ -12,6 +12,11 @@ M2 在此之上再交付四件事：①**反问通道**（worker 只有 `boss_re
 各自独立状态，`boss_summary` 给整任务收尾视图与判定）③**失败不连坐 + 让位**（失败项单独列出；第三方接管
 某张子卡时代码让位，不再驱动也不落它的终态）④**兼容与降级**（旧账本必读、新增字段一律可选、网关/账本失败
 都给明确 reason，不崩不静默）。
+
+M3 收尾三件事：①**降级通道**（`fallback: "board"`：网关不可用时改由任务板级联执行子卡，插件不再自己建会话，
+返回 `mode: "board-fallback"`；网关在派发时死掉也会自动降级并 warning）②**审计日志**（`audit-YYYYMMDD.jsonl`，一行一事件，
+只追加、写不进去不影响主流程）③**整笔任务收尾**（`boss_finish` 按 `readyToClose` 判定给父卡落终态；
+`boss_inbox` 新增 `settledOpen` 把"回报完但问题还开着"的那些捞出来）。
 
 ## 包与构建
 
@@ -27,7 +32,7 @@ M2 在此之上再交付四件事：①**反问通道**（worker 只有 `boss_re
 构建脚本先找本包 `node_modules` 里的 esbuild，找不到再找同级 `dsh-task-board/node_modules`，因此不联网也能编。
 二次构建产物字节一致（README 末尾给了校验命令）。
 
-## 七个工具
+## 八个宿主工具（+ worker 的两个）
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
@@ -38,6 +43,7 @@ M2 在此之上再交付四件事：①**反问通道**（worker 只有 `boss_re
 | `boss_answer` | `{ subtaskId, answer, questionId? }` | 回答问题：答复以**一条 user message** 投进该子会话（`session/prompt`），问题标 `answered`、子任务回 `running`，worker 从停下的地方继续。无问题可答 → `no-open-question`；已让位的子任务拒绝作答 |
 | `boss_inbox` | `{ taskKey? }` | 汇总所有在等答复的问题（按任务分组，带 questionId / 子任务 / 产品 / 工区 / 等待时长 / 上下文 / options），boss 拿它一次问用户 |
 | `boss_summary` | `{ taskKey }` | 整任务收尾视图：父卡、每子任务的状态/回报摘要/越界/分支核对/待答问题/最后活动时间、`counts`，以及 `readyToClose` 判定 |
+| `boss_finish` | `{ taskKey, summary? }` | 按 `readyToClose` 收尾整笔任务：false 时**拒绝** \(`not-ready` + 阻塞项列表\)；true 时把父卡经 `record-external-outcome` 落终态——**没有 failed/blocked 才 succeeded**，否则 failed 并把失败摘要写进 summary。子卡终态由 `boss_collect`/`boss_report` 落，不在这里 |
 
 ### 任务板上的父子结构
 
@@ -102,6 +108,31 @@ waitingMinutes（默认 30）内没人答
   会话（`cardSettled: false` 并说明原因）、`boss_answer` 拒绝为它作答；
 - `boss_summary` 在 `yielded[]` 里标注 `by`，并按判定规则把它当作「已结束」。
 
+## 两条执行通道（fallback）
+
+| 通道 | 何时用 | 谁执行 | 返回 | status/collect 读什么 |
+| --- | --- | --- | --- | --- |
+| `session`（默认） | `fallback: "none"` 且网关可用 | 插件自己建子会话并驱动 | `mode: "session"` + 真 `sessionId` | 子会话历史 |
+| `board-fallback` | 配置 `fallback: "board"`，**或**网关服务缺失 / `invoke` 抛 `service-unavailable` 一类不可用错误 | 任务板的级联（`task_board_run`） | `mode: "board-fallback"` + `sessionId: ""` | 子卡与卡的执行记录，**不假装有会话** |
+
+- 自动降级只认「网关不可用」：`service-unavailable` / `method-unavailable` / `not available` / 连接中断这类。
+  `session/conflict`、工区无法附加这类**业务拒绝**不降级——它们各有自己的返回，混进来会把真 bug 藏掉。
+- 降级一定带 `warning`（gateway-unavailable ... falling back to the task board），并写一条 `fallback` 审计。
+- 降级通道要求任务板在场：`boardMirror: false` 直接拒绝（`fallback-needs-board`），不假装成功。
+- 板载模式下 `boss_close` 只表示「本插件不再追踪」：`did` 三项全 false，并说明会话与卡都归任务板。
+
+## 审计日志
+
+`~/.dsh/boss-agent/audit-YYYYMMDD.jsonl`，一行一个事件（只追加，每行一个 JSON）。样例：
+
+    {"ts":"2026-12-03T09:58:18.286Z","event":"collect","subtaskId":"sub-abc","taskKey":"bt-x",
+     "product":"m3-degraded","workspacePath":"/abs/ws","cardId":"card-1","actor":"boss-agent",
+     "mode":"board-fallback","detail":{"cardStatus":"failed"}}
+
+事件类型：`dispatch` / `ask` / `report` / `answer` / `collect` / `close` / `takeover` / `fallback` / `finish`（另留 `error`）。
+`actor` 区分 `boss-agent` 与 `boss-worker`，`mode` 区分会话通道与板载通道。写不进去只在 `console.warn` 留一行、
+并把 `audit-write-failed` 当 warning 交回调用方：丢一行审计可以，丢一次派发不行。
+
 ## 两个 agent preset
 
 插件激活时用 `ctx.get('agentPresets').register(...)` 自己声明（不需要 profile 加 preset 行）：
@@ -131,6 +162,7 @@ disposer 交给 `ctx.effect`，HMR 重挂时先释放；preset 内若有 provide
     bossModel: { provider: deepseek, model: deepseek-chat }
     stallMinutes: 15
     waitingMinutes: 30     # worker 的问题多久没人答就转 stalled（默认 30，可给小数）
+    fallback: "none"       # "none" = 自己建会话；"board" = 交给任务板级联执行（默认 none）
     boardMirror: true      # 任务板父子卡 + record-external-outcome（默认开）
     boundaryCheck: true    # 越界差分（默认开）
     guardEnabled: true     # 工区占用判定（默认开）
@@ -140,7 +172,25 @@ disposer 交给 `ctx.effect`，HMR 重挂时先释放；preset 内若有 provide
 四个开关都默认开，只有显式 `false`（或 YAML 的 `'false'` / `0`）才关；关掉后的行为分别是：不建卡、
 不算差分、只按存在性判工区、不注册 preset。
 
-路由优先级：工具入参 `model` → `products[product].model` → `bossModel` → 会话默认。
+路由优先级：工具入参 `model` -> `products[product].model` -> `bossModel` -> 会话默认。
+
+### 配置项与代码位置对照表
+
+| 配置项 | 默认 | 读取位置 | 用在哪 |
+| --- | --- | --- | --- |
+| `products.<name>.workspaces` | 无 | `src/config.ts` `readProduct` | `boss_dispatch` 候选工区（`src/tools.ts` 选工区段） |
+| `products.<name>.model` | 无 | `src/config.ts` `readProduct` | 子会话路由 `resolveRoute` |
+| `bossModel` | 无 | `src/config.ts` `readBossModel` | 路由兜底 `resolveRoute` |
+| `stallMinutes` | 15 | `src/config.ts` `readStallMinutes` | `boss_status` 判 stalled（`deriveState`） |
+| `waitingMinutes` | 30 | `src/config.ts` `readWaitingMinutes` | `questions.ts` `expireWaiting`（status/inbox/summary/finish 都触发） |
+| `boardMirror` | true | `src/config.ts` `readSwitch(boardMirror)` | 建卡与落终态；false 时 `fallback: board` 直接拒绝 |
+| `boundaryCheck` | true | `src/config.ts` `readSwitch(boundaryCheck)` | `verifySubtask` 的越界差分 |
+| `guardEnabled` | true | `src/config.ts` `readSwitch(guardEnabled)` | `judgeWorkspace` 占用判定（关掉只判存在性并 warning） |
+| `presets` | true | `src/config.ts` `readSwitch(presets)` | `src/index.ts` 注册两个 preset；`boss_dispatch` 是否钉 `agentPreset` |
+| `fallback` | `"none"` | `src/config.ts` `readFallback` | `src/tools.ts` 通道选择（`finishOnBoard`） |
+
+四个开关（`boardMirror` / `boundaryCheck` / `guardEnabled` / `presets`）默认开、只有显式 `false` 才关；
+`fallback` / `waitingMinutes` / `stallMinutes` 是取值项。
 
 ## 账本与审计文件
 
@@ -152,6 +202,7 @@ disposer 交给 `ctx.effect`，HMR 重挂时先释放；preset 内若有 provide
 | `baseline/<subtaskId>.json` | 派发前的**全量** `git status --porcelain` 路径清单（账本里只放数量+哈希+前十条，避免几百上千行灌进账本） |
 | `presets.json` | 两个 preset 的注册结果与 roster 诊断 |
 | `worker-tool-mask.json` | 每个 worker 会话被掩掉的工具名（最近 50 条） |
+| `audit-YYYYMMDD.jsonl` | 审计日志，一行一事件（dispatch/ask/report/answer/collect/close/takeover/fallback/finish） |
 
 写入一律「同目录临时文件 + rename」，读改写经一条进程内串行队列。
 
@@ -198,6 +249,26 @@ collect 返回 yielded 不再落终态、summary 标注 by）
 **⑥等待超时**（第二个问题不答 → 超过等待窗口转 stalled、问题保留、inbox 仍列出它）
 结束前把本插件自己的会话 `boss_close`、所有测试卡 archive。
 
+### M3 冒烟
+
+    ./test/run-m3-smoke.sh     # 两个独立进程：phase session（fallback none）+ phase board（fallback board）
+
+- **phase session**：一次会话通道派发（`mode: "session"` + 真 sessionId）→ 把 `ctx.typertGateway.invoke/stream`
+  改成抛 `gateway/service-unavailable` 再派一次 → 自动降级（`mode: "board-fallback"`、`sessionId: ""`、warning 含
+  `gateway-unavailable`）→ 板载卡用 `boss_collect` 读（mode 仍是 board-fallback、没有 report）→ 一个还在跑的子任务
+  让 `boss_finish` 拒绝（`not-ready` + 阻塞列表）→ 等它回报完 → `boss_finish` 落父卡（todo -> done）→ 审计文件逐行
+  `JSON.parse` 通过且事件覆盖 dispatch/ask/report/close/collect/fallback/finish。
+- **phase board**：`fallback: "board"` 下派发 → `mode: "board-fallback"`、`sessionId: ""`；卡上有**任务板自己开的会话**的
+  执行记录（`execution.sessionId` 非空）；`boss_status`/`boss_collect` 读卡并说明「没有会话、没有结构化回报」；
+  卡到终态后 `boss_finish` 落父卡。
+
+## Skill（给人用的用法说明）
+
+仓库里的 `skill/SKILL.md` 就是那份 skill 的源文件（front-matter：`name` + `description`，与本机其它 skill 同格式）。
+安装：把它放到 `~/.dsh/skills/boss-agent/SKILL.md`（本机 `~/.dsh/skills` 下每个技能一个同名目录）。
+
+> 说明：本次交付时 `~/.dsh/skills/**` 在会话层面被规则 deny（写不进去），所以文件随仓库交付，由使用方复制安装。
+
 ## 与 M0 的兼容性
 
 - **工具名/参数没变**：M0 的三个工具参数一字未改，只**新增** `boss_close` 与返回里的可选字段
@@ -205,6 +276,9 @@ collect 返回 yielded 不再落终态、summary 标注 by）
 - **账本 `version: 1` 不变**：M1 只加可选字段，M0 写的旧记录照常读（冒烟里有专门一步读旧记录）；
   旧记录的 `baseline` 没有 `digest`/`sample`，因此对它做越界差分时只会得到
   `boundary-unchecked: the dispatch recorded no baseline path list` 这种显式告警，不会当成「无改动」。
+- **M3 只加不改**：一个新工具（`boss_finish`）、一个配置项（`fallback`）、账本两个可选字段（`mode` / `tasks[].finished`）、
+  一个审计文件都（`audit-YYYYMMDD.jsonl`）与 `boss_inbox` 的 `settledOpen` 字段。会话通道派发现在显式返回 `mode: "session"`，
+  旧调用方不看这个字段也不受影响；M0/M1/M2 的记录没有 `mode`，一律按会话通道对待。
 - **默认行为变了两处**（都可配关掉）：派发会建任务板父子卡（`boardMirror`），子会话会用 `boss-worker`
   preset（`presets`）。关掉即回到 M0 形态。
 - **M2 只加不改**：三个新工具（`boss_answer` / `boss_inbox` / `boss_summary`），两个 worker 工具，账本三个可选字段，
@@ -213,25 +287,25 @@ collect 返回 yielded 不再落终态、summary 标注 by）
   里没有 `taskKey`，因此不会被 `boss_summary` 归入任何任务——它只汇总 M2 起派发的子任务，且在这种情况下返回
   `task-not-found` 而不是猜一个分组。
 
-## 已知缺口（M3 及以后）
+## 已知缺口（M3 之后）
 
-1. **宿主工具仍是全局注册**：任意会话都看得到 `boss_dispatch`；worker 靠掩码行把它们挡住（M2 冒烟断言了 worker 面
-   恰好两个）。要彻底按角色隔离，应改成「只在不带掩码的角色里注册」，那会改变 M0 行为，M3 再定。
-2. **父卡不会自动收尾**：父卡是锚点，不判「全部子任务已完成」，也不自动沉淀结论，它留在 `todo`。
-   父卡是真父卡（子卡用 `parentId` 挂着），所以在 GUI 上手动 run 父卡会触发任务板级联执行整棵子树——插件会在下一次
-   读取时把被接管的子任务标 `yielded`，但不会阻止那次级联。
-3. **并发上限 / 依赖编排**：`dependsOn`、同产品并发上限、一处汇总提问（把 inbox 直接接成一次 ask_user_question）都没做；
-   现在是「boss 自己并发派 + 用 inbox 批量问」。
-4. **让位只到「检测 + 停手」**：不抢占、不回滚，也不把被接管卡上的结果合并回来。
-5. **验厂只到「新增路径」粒度**：已脏文件被再次改动不会被差分发现（porcelain 的状态码不变就看不出来），
-   需要内容级对比得上真正的 `git diff` 快照。
-6. **不自动回滚**：失败项只报告，不替用户回退（跨库回滚风险高于收益）。
-7. **账单锁是进程内串行队列**，不是跨进程文件锁；多 Host 进程同时派发只会互相覆盖最新一次写（每次写仍原子）。
-8. **`boss_status` 是同步读**，一次调用按子任务数串行读会话历史（最多 8 页/会话），且每次都会跑两三个 git 命令。
-9. **归档语义**：`boss_close archive:true` 走 `workspace/archiveSession { stopActivity:true }` 把会话从工区面板
-   隐藏并请求停掉其工作；它不是"杀死会话"，返回体也照实这么说。
-10. **M3 待做**：降级开关（网关不可用时的 A 方案）、审计日志（哪个会话在哪个工区跑了什么，现在只有账本+掩码审计）、
-   文档与 skill 同步、看板卡片 UI。
+1. **看板卡片 UI 不做**（明确不做，理由见下）。
+2. **宿主工具仍是全局注册**：任意会话都看得到 `boss_dispatch`；worker 靠掩码行挡住（冒烟断言 worker 面恰好两个）。
+3. **父卡不会自动收尾**：要显式 `boss_finish`；GUI 手动 run 父卡仍会触发级联，插件只会把被接管的子任务标 `yielded`。
+4. **并发上限 / 依赖编排**：`dependsOn`、同产品并发上限、把 inbox 直接接成一次 ask_user_question 都没做。
+5. **让位只到「检测 + 停手」**：不抢占、不回滚、不合并被接管卡上的结果。
+6. **越界差分只到「新增路径」粒度**：已脏文件被再次改动看不出来，要内容级对比得自己做 git diff 快照。
+7. **不自动回滚**：失败项只报告。
+8. **账本锁是进程内串行队列**，不是跨进程文件锁。
+9. **`boss_status` 是同步读**：一次调用按子任务数串行读会话历史（最多 8 页/会话），外加每任务两三个 git 命令。
+10. **归档语义**：`boss_close archive:true` 走 `workspace/archiveSession { stopActivity:true }`，不是「杀死会话」。
+11. **板载通道拿不到结构化回报**：任务板不保存它，所以 `boss_collect` 在 board-fallback 下只给卡状态与执行记录。
+
+### 为什么这轮不做看板卡片 UI
+
+本插件是**宿主侧**插件：只注册工具、写账本与审计，不渲染任何前端。要在看板上画 boss 任务的卡片（父子树高亮、
+问题徽标、让位标记），需要改 `dsh-task-board` 的 **client 包**（React 半 + 它自己的 extension seat），那是另一条产品线，
+且会把这轮改动扩散到另一个仓库。当前信息已在工具返回里齐了（`boss_summary` / `boss_inbox`），够人判读。
 
 ## 构建与产物校验
 

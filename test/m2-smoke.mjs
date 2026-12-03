@@ -258,18 +258,19 @@ export async function apply(ctx) {
     // asking the model to recite its own catalog is not, so its answer is kept as
     // corroboration only.
     const workerModule = await import('../lib/worker-tools.js')
+    const hostModule = await import('../lib/index.js')
+    const hostTools = [...hostModule.BOSS_TOOL_NAMES].sort()
     const mask = JSON.parse(await readFile(join(AUDIT, 'worker-tool-mask.json'), 'utf8'))
     const maskRow = Array.isArray(mask) ? mask.find(entry => entry.sessionId === askRun.sessionId) : undefined
     const registered = [...workerModule.WORKER_TOOL_NAMES]
     steps.workerSurface = {
       ok: Array.isArray(maskRow?.denied)
-        && maskRow.denied.length === 7
-        && ['boss_dispatch', 'boss_status', 'boss_collect', 'boss_close', 'boss_answer', 'boss_inbox', 'boss_summary']
-          .every(name => maskRow.denied.includes(name))
+        && JSON.stringify([...maskRow.denied].sort()) === JSON.stringify(hostTools)
         && registered.length === 2
         && registered.includes('boss_report')
         && registered.includes('boss_ask_parent'),
       deniedByMask: maskRow?.denied ?? null,
+      hostTools,
       registeredByPreset: registered,
       modelReported: listed,
       modelTail: surfaceText.slice(-300),

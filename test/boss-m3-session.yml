@@ -1,0 +1,24 @@
+# M3 capability smoke, PHASE A (execution channel = session, plus the runtime
+# degradation from a dead gateway). Booted by test/run-m3-smoke.sh with a private
+# DSH home and private git sandboxes on an OS-chosen port.
+#
+# dsh-pocket and dsh-wechat are disabled so this throwaway process never touches
+# the live server's tunnel or WeChat binding.
+- id: dsh-pocket
+  disabled: true
+- id: dsh-wechat
+  disabled: true
+- insert:
+    - id: boss-agent
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/lib/index.js
+      config:
+        stallMinutes: 15
+        waitingMinutes: 0.2
+        fallback: "none"
+        products:
+          m3:
+            workspaces:
+              - /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/.smoke/m3/a
+              - /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/.smoke/m3/c
+    - id: boss-agent-smoke
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/test/m3-smoke.mjs
