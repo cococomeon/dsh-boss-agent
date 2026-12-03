@@ -88,6 +88,9 @@ boss_watch({ subtaskId })          # 只盯一个子任务
 - 被判 `failed` 的子任务，`boss_collect` 直接把判定原因（`session-lost` / `ended-without-report`）作为 `reason` 返回；
   卡上的执行记录也带着同一句话，不用再猜为什么失败。
 - 被判 `stalled` 是真停滞、不是失败：可以 `boss_answer` 追问、`boss_status` 看最后输出，或者直接 `boss_close` 收掉。
+- **怀疑巡检本身没在跑**（看板长时间不动、卡上标签不更新）：调 `boss_health({})`。`watchdogStarted`、`cycles`、
+  `lastPollAgoMs`、`lastError`、`restartSuspected` 直接回答「活没活、上次什么时候、上次为什么挂」。它还会顺手把
+  定时器拉起来；但**升级到带定时器的版本后要重启 `dsh web`**，touch 热加载只重新注册工具、不启动后台定时器。
 
 ## 怎么收尾
 

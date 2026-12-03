@@ -141,7 +141,7 @@ export async function apply(ctx) {
   // The board row registers its tools slightly after ours, so wait for the whole
   // surface instead of sampling it once at activation.
   {
-    const needed = ['boss_dispatch', 'boss_watch', 'boss_finish', 'task_board_get', 'task_board_manage', 'workspace_guard_register']
+    const needed = ['boss_dispatch', 'boss_watch', 'boss_finish', 'boss_health', 'task_board_get', 'task_board_manage', 'workspace_guard_register']
     const deadline = Date.now() + 60000
     let present = []
     while (Date.now() < deadline) {
@@ -175,7 +175,118 @@ export async function apply(ctx) {
   steps.regions = { ok: regA?.ok === true && regC?.ok === true }
 
   try {
-    if (PHASE === 'off') {
+
+    if (PHASE === 'health') {
+      // One live subtask first: it creates the ledger this phase corrupts, and it
+      // gives the cycles something to scan (a scan of zero is not what we assert).
+      track(await dispatch.execute({
+        product: 'm4-health',
+        taskKey: KEY('health'),
+        taskTitle: '[boss-test] M4 巡检健康',
+        goal: '先用 bash 执行 sleep 40，然后只回一句话：health-ok。不要调用 boss_report。',
+        workspacePath: A,
+      }, EXEC))
+      await sleep(1500)
+      // ---- a) cycles advance and EVERY cycle leaves a poll line ------------
+      const first = await until(async () => {
+        const h = await tools.get('boss_health').execute({}, EXEC)
+        return (h?.cycles ?? 0) >= 2 ? { done: true, health: h } : { done: false, cycles: h?.cycles ?? null }
+      }, 60000, 1000)
+      const auditA = await auditSince()
+      const pollsA = auditA.entries.filter(entry => entry.event === 'poll' && entry.actor === 'watchdog')
+      steps.healthCycles = {
+        ok: first.done === true
+          && first.health?.watchdogStarted === true
+          && first.health?.pollSeconds === 3
+          && first.health?.restartSuspected === false
+          && pollsA.length >= (first.health?.cycles ?? 0),
+        cycles: first.health?.cycles ?? null,
+        pollLines: pollsA.length,
+        watchdogStarted: first.health?.watchdogStarted ?? null,
+        restartSuspected: first.health?.restartSuspected ?? null,
+        reasons: first.health?.restartReasons ?? null,
+        stateFile: first.health?.stateFile ?? null,
+        pollDetail: pollsA.slice(-1).map(entry => entry.detail),
+      }
+
+      // ---- b) a cycle that throws becomes a watchdog-error + lastError ----
+      // Corruption cannot produce this: every layer the cycle touches swallows its
+      // own errors (ledger read returns an empty document). So the smoke arms the
+      // documented fault seam, which is what a real bug looks like from inside.
+      const stateFile = first.health?.stateFile
+      const hostModule = await import('../lib/index.js')
+      hostModule.setWatchdogFault('m4 smoke: injected watchdog cycle failure')
+      const raised = await until(async () => {
+        const audit = await auditSince()
+        const error = audit.entries.filter(entry => entry.event === 'watchdog-error').slice(-1)[0]
+        return error === undefined ? { done: false } : { done: true, error }
+      }, 40000, 1000)
+      const brokenHealth = await tools.get('boss_health').execute({}, EXEC).catch(error => ({ ok: false, error: errorText(error) }))
+      hostModule.setWatchdogFault(undefined)
+      steps.healthError = {
+        ok: raised.done === true
+          && typeof raised.error?.detail?.error === 'string'
+          && raised.error.detail.error.includes('injected watchdog cycle failure')
+          && String(brokenHealth?.lastError ?? '').includes('injected watchdog cycle failure')
+          && Array.isArray(raised.error?.detail?.stack),
+        errorEvent: raised.error ?? null,
+        healthWhileBroken: {
+          watchdogStarted: brokenHealth?.watchdogStarted ?? null,
+          lastError: brokenHealth?.lastError ?? null,
+          ledgerError: brokenHealth?.ledgerError ?? null,
+        },
+      }
+      // It must come back on its own once the ledger is readable again.
+      const recovered = await until(async () => {
+        const h = await tools.get('boss_health').execute({}, EXEC)
+        return h?.lastError === undefined && (h?.cycles ?? 0) > (brokenHealth?.cycles ?? 0)
+          ? { done: true, health: h }
+          : { done: false, lastError: h?.lastError ?? null, cycles: h?.cycles ?? null }
+      }, 60000, 1000)
+      steps.healthRecovered = {
+        ok: recovered.done === true && typeof stateFile === 'string',
+        cycles: recovered.health?.cycles ?? null,
+        lastError: recovered.health?.lastError ?? null,
+      }
+    } else if (PHASE === 'stale') {
+      // ---- d) a live subtask + a stale last poll => restartSuspected -------
+      const dispatched = track(await dispatch.execute({
+        product: 'm4-stale',
+        taskKey: KEY('stale'),
+        taskTitle: '[boss-test] M4 陈旧状态',
+        goal: '只回一句话：stale-ok。不要读文件、不要执行命令，也不要调用 boss_report。',
+        workspacePath: A,
+      }, EXEC))
+      const store = process.env.DSH_BOSS_AGENT_HOME ?? join(HOME, 'boss-agent')
+      const statePath = join(store, 'watchdog-state.json')
+      // Pretend the last poll happened five and a half hours ago: with pollSeconds 3600
+      // that is > 3x the interval, while the timer itself is alive (so the
+      // watchdog-not-started rule cannot be what fires).
+      const forged = {
+        pid: process.pid,
+        appliedAt: Date.now(),
+        applyCount: 1,
+        cycles: 7,
+        lastPollAt: Date.now() - 20_000 * 1000,
+        pollSeconds: 3600,
+      }
+      await writeFile(statePath, JSON.stringify(forged, null, 2), 'utf8')
+      const health = await tools.get('boss_health').execute({}, EXEC)
+      steps.restartSuspected = {
+        ok: health?.watchdogStarted === true
+          && health?.pollSeconds === 3600
+          && health?.nonTerminalSubtasks >= 1
+          && health?.restartSuspected === true
+          && (health?.restartReasons ?? []).some(reason => reason.startsWith('poll-overdue')),
+        watchdogStarted: health?.watchdogStarted ?? null,
+        pollSeconds: health?.pollSeconds ?? null,
+        nonTerminalSubtasks: health?.nonTerminalSubtasks ?? null,
+        lastPollAgoMs: health?.lastPollAgoMs ?? null,
+        restartSuspected: health?.restartSuspected ?? null,
+        restartReasons: health?.restartReasons ?? null,
+        dispatched: dispatched?.subtaskId ?? null,
+      }
+    } else if (PHASE === 'off') {
       // ---- 7) pollSeconds: 0 must mean NO timer at all ----------------------
       track(await dispatch.execute({
         product: 'm4-off',
@@ -388,13 +499,17 @@ export async function apply(ctx) {
     steps.cleanupFailure = { ok: false, error: errorText(error) }
   }
 
-  const pass = steps.toolWait?.ok
-    && (PHASE === 'off'
-      ? steps.timerOff?.ok
-      : steps.silentDispatch?.ok && steps.silentStalled?.ok
-        && steps.noreportDispatch?.ok && steps.cardRunning?.ok && steps.endedWithoutReport?.ok
-        && steps.cardFailed?.ok && steps.sessionLost?.ok
-        && steps.watchBaseline?.ok && steps.watchTimeout?.ok && steps.watchChange?.ok
-        && steps.audit?.ok)
+  const phaseOk = PHASE === 'health'
+    ? steps.healthCycles?.ok === true && steps.healthError?.ok === true && steps.healthRecovered?.ok === true
+    : PHASE === 'stale'
+      ? steps.restartSuspected?.ok === true
+      : PHASE === 'off'
+        ? steps.timerOff?.ok === true
+        : steps.silentDispatch?.ok === true && steps.silentStalled?.ok === true
+          && steps.noreportDispatch?.ok === true && steps.cardRunning?.ok === true && steps.endedWithoutReport?.ok === true
+          && steps.cardFailed?.ok === true && steps.sessionLost?.ok === true
+          && steps.watchBaseline?.ok === true && steps.watchTimeout?.ok === true && steps.watchChange?.ok === true
+          && steps.audit?.ok === true
+  const pass = steps.toolWait?.ok === true && phaseOk
   finish(pass ? 0 : 11)
 }

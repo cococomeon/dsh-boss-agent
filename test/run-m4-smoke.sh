@@ -11,7 +11,11 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 SCRATCH="$REPO/.smoke/m4"
 
 status=0
-for phase in watchdog off; do
+# watchdog: the timer notices what no tool call did
+# health:   cycles/poll lines exist, and a throwing cycle becomes a watchdog-error
+# stale:    a stale state file + a live subtask must raise restartSuspected
+# off:      pollSeconds 0 -> no timer, and no false alarm
+for phase in watchdog health stale off; do
   SMOKE_HOME="$SCRATCH/home-$phase"
   rm -rf "$SMOKE_HOME"
   mkdir -p "$SMOKE_HOME/storages" "$SMOKE_HOME/sessions" "$SMOKE_HOME/task-board" "$SMOKE_HOME/logs" "$SMOKE_HOME/boss-agent"

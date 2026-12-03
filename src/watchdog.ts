@@ -21,6 +21,8 @@
  *
  * @module dsh-boss-agent/watchdog
  */
+import { readFile, rename, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { appendAudit } from './audit.ts'
 import type { BoardBridge } from './board.ts'
 import type { BossAgentConfig } from './config.ts'
@@ -430,12 +432,10 @@ export async function runPoll(
   }
 
   const flipped = changes.filter(change => change.to === 'stalled' && change.basis === 'waiting-expired').map(change => change.subtaskId)
-  if (changes.length > 0 || scanned > 0) {
-    void appendAudit(deps.auditDir(), 'poll', {
-      actor: options.source ?? 'watchdog',
-      detail: { scanned, skipped, changed: changes.length, boardUpdates: boardUpdates.length, yielded: takeover.marked.length, warnings: warnings.length },
-    })
-  }
+  // No audit line here on purpose: whether a pass is worth a line depends on WHO ran
+  // it. The timer logs every cycle (that is how "is it running?" becomes answerable);
+  // a tool call logs only through its own events, so a busy caller cannot flood the
+  // audit with "nothing happened" lines.
   return { scanned, skipped, changed: changes, flipped, yielded: takeover.marked, warnings, notes, ledger }
 }
 
@@ -545,6 +545,8 @@ export async function waitForChanges(
   states: Record<string, string>
   note: string
 }> {
+  // A long poll is also an opportunity to heal a process whose timer never started.
+  ensureWatchdog(deps, exec)
   const key = (filter.taskKey ?? '') + '|' + (filter.subtaskId ?? '')
   const started = Date.now()
   const deadline = started + timeoutMs
@@ -603,18 +605,163 @@ export async function waitForChanges(
   return { baseline: false, timedOut: true, waitedMs: Date.now() - started, changes: [], scanned, states: snapshot.states, note: 'no change within the window' }
 }
 
+/** Everything needed to answer "is the watchdog actually running?".
+ *
+ * This exists because the question was unanswerable: the timer silently stays quiet
+ * when there is nothing to judge, and a cycle that throws only reached console.warn.
+ * A health record has to distinguish "no work to do" from "the timer never started"
+ * and from "it starts and dies every cycle".
+ */
+export interface WatchdogState {
+  pid: number
+  /** When this process last (re)started the timer. */
+  appliedAt: number
+  /** How many times startWatchdog ran for this store in this process (HMR re-applies). */
+  applyCount: number
+  /** Cycles completed in this process. */
+  cycles: number
+  /** When the last cycle FINISHED, carried across restarts through the state file. */
+  lastPollAt?: number
+  /** The last cycle failure, verbatim (message + first stack lines). */
+  lastError?: string
+  /** The configured interval this state was written for. */
+  pollSeconds: number
+  /** Why the timer is not running now, when it was stopped deliberately. */
+  stoppedReason?: string
+  /** How many times this process DISPOSED the timer (a hot reload does that). */
+  disposeCount?: number
+}
+
+/** A live timer plus the state it accumulates. */
+interface WatchdogInstance {
+  handle: NodeJS.Timeout
+  state: WatchdogState
+}
+
+/** One entry per store directory: a re-apply replaces its predecessor instead of
+ * leaking a second timer (two timers would double every write and the audit). */
+const instances = new Map<string, WatchdogInstance>()
+
+/** Where the watchdog keeps its state, beside the ledger and the audit. */
+export function watchdogStatePath(deps: WatchdogDeps): string {
+  return join(deps.auditDir(), 'watchdog-state.json')
+}
+
+/** Read the state file, tolerating an absent or unreadable one. */
+async function readStateFile(deps: WatchdogDeps): Promise<WatchdogState | undefined> {
+  try {
+    const text = await readFile(watchdogStatePath(deps), 'utf8')
+    const parsed = JSON.parse(text) as WatchdogState
+    return typeof parsed === 'object' && parsed !== null ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Persist the state so another process (or a restarted one) can read it. */
+async function writeStateFile(deps: WatchdogDeps, state: WatchdogState): Promise<void> {
+  try {
+    const path = watchdogStatePath(deps)
+    const temp = path + '.tmp-' + process.pid
+    await writeFile(temp, JSON.stringify(state, null, 2), 'utf8')
+    await rename(temp, path)
+  } catch (error) {
+    await appendAudit(deps.auditDir(), 'error', { actor: 'watchdog', detail: { note: 'watchdog-state-write-failed: ' + messageOf(error) } })
+  }
+}
+
+/** Keep only the head of a stack: enough to identify it, not enough to flood the audit. */
+function errorDigest(error: unknown): string {
+  const message = messageOf(error)
+  const stack = error instanceof Error && typeof error.stack === 'string' ? error.stack.split('\n').slice(0, 4).join(' | ') : ''
+  return stack === '' ? message : message + ' @ ' + stack
+}
+
+/**
+ * Fault injection for the smoke test, and nothing else.
+ *
+ * The cycle is deliberately impossible to break from outside: every layer it touches
+ * (ledger read, board, audit) swallows its own errors, so the error path this round
+ * exists to make observable could never be exercised by corrupting a file. Rather
+ * than leave the path untested, a string can be armed here and the next cycle throws
+ * it verbatim — which is exactly what a real bug would look like.
+ * @param message - the failure to raise on every cycle, or undefined to disarm.
+ */
+export function setWatchdogFault(message?: string): void {
+  injectedFault = message
+}
+
+/** Whether a fault is armed (surfaced in health so a test never reads as a real one). */
+export function watchdogFaultArmed(): boolean {
+  return injectedFault !== undefined
+}
+
+let injectedFault: string | undefined
+
+/** Run one timer cycle: judge, record, and NEVER throw out of the timer. */
+async function cycleOnce(
+  deps: WatchdogDeps,
+  exec: unknown,
+  instance: WatchdogInstance,
+  onError?: (error: unknown) => void,
+): Promise<void> {
+  const state = instance.state
+  try {
+    if (injectedFault !== undefined) throw new Error(injectedFault)
+    const report = await runPoll(deps, exec, { source: 'watchdog' })
+    state.cycles += 1
+    state.lastPollAt = Date.now()
+    delete state.lastError
+    // One line per cycle, always: an operator must be able to tell a quiet watch
+    // from a dead one from the audit alone.
+    await appendAudit(deps.auditDir(), 'poll', {
+      actor: 'watchdog',
+      detail: {
+        scanned: report.scanned,
+        skipped: report.skipped,
+        changed: report.changed.length,
+        yielded: report.yielded.length,
+        warnings: report.warnings.length,
+        cycles: state.cycles,
+        pollSeconds: state.pollSeconds,
+      },
+    })
+  } catch (error) {
+    const digest = errorDigest(error)
+    state.lastError = digest
+    // A cycle that throws must be visible OUTSIDE this process: console.warn is not
+    // an observation channel for somebody reading the board from a browser.
+    await appendAudit(deps.auditDir(), 'watchdog-error', {
+      actor: 'watchdog',
+      detail: {
+        error: messageOf(error),
+        stack: error instanceof Error && typeof error.stack === 'string' ? error.stack.split('\\n').slice(0, 8) : [],
+        cycles: state.cycles,
+        pollSeconds: state.pollSeconds,
+      },
+    })
+    onError?.(error)
+  } finally {
+    await writeStateFile(deps, state)
+  }
+}
+
 /** The watchdog timer handle. */
 export interface WatchdogHandle {
-  stop(): void
+  stop(reason?: string): void
   /** Cycles completed so far, for the audit and the smoke. */
   cycles(): number
 }
 
 /**
- * Start the background judgement loop.
+ * Start (or RESTART) the background judgement loop for this store.
+ *
+ * Idempotent on purpose: a hot reload runs apply again, and starting a second timer
+ * would double every write. The previous instance is stopped first, and the counters
+ * carry over through the state file so "when was the last poll" survives a restart.
  * @param deps - watchdog dependencies.
  * @param exec - the run context the board writes should carry.
- * @param onError - called with a failed cycle so the row can log it once.
+ * @param onError - called with a failed cycle, for the host log.
  * @returns the handle, or undefined when the timer is disabled (`pollSeconds: 0`).
  */
 export function startWatchdog(
@@ -623,28 +770,164 @@ export function startWatchdog(
   onError?: (error: unknown) => void,
 ): WatchdogHandle | undefined {
   const seconds = readPollSeconds(deps.config())
-  if (seconds <= 0) return undefined
-  let cycles = 0
+  const key = deps.auditDir()
+  const previous = instances.get(key)
+  const carried: WatchdogState | undefined = previous?.state
+  if (previous !== undefined) {
+    clearInterval(previous.handle)
+    previous.state.stoppedReason = 'restarted'
+    instances.delete(key)
+  }
+  if (seconds <= 0) {
+    // Record the decision too: "disabled" and "never started" are different answers.
+    if (carried !== undefined) {
+      carried.stoppedReason = 'pollSeconds=0'
+      void writeStateFile(deps, carried)
+    }
+    return undefined
+  }
+  const state: WatchdogState = {
+    pid: process.pid,
+    appliedAt: Date.now(),
+    applyCount: (carried?.applyCount ?? 0) + 1,
+    cycles: 0,
+    ...(carried?.lastPollAt === undefined ? {} : { lastPollAt: carried.lastPollAt }),
+    pollSeconds: seconds,
+    ...(carried?.disposeCount === undefined ? {} : { disposeCount: carried.disposeCount }),
+  }
   let running = false
   const timer = setInterval(() => {
     // One slow cycle must not stack: the next tick skips while this one is open.
     if (running) return
     running = true
-    void runPoll(deps, exec, { source: 'watchdog' })
-      .then(() => {
-        cycles += 1
-      })
-      .catch((error: unknown) => {
-        onError?.(error)
-      })
-      .finally(() => {
-        running = false
-      })
+    void cycleOnce(deps, exec, { handle: timer, state }, onError).finally(() => {
+      running = false
+    })
   }, seconds * 1000)
   // A background timer must never keep the process alive on its own.
-  if (typeof timer === 'object' && timer !== null && 'unref' in timer) (timer as { unref(): void }).unref()
+  if (typeof timer === 'object' && timer !== null && 'unref' in timer) (timer as unknown as { unref(): void }).unref()
+  const instance: WatchdogInstance = { handle: timer, state }
+  instances.set(key, instance)
+  void writeStateFile(deps, state)
   return {
-    stop: () => clearInterval(timer),
-    cycles: () => cycles,
+    stop: (reason?: string) => {
+      clearInterval(timer)
+      state.stoppedReason = reason ?? 'stopped'
+      state.disposeCount = (state.disposeCount ?? 0) + 1
+      instances.delete(key)
+      void writeStateFile(deps, state)
+    },
+    cycles: () => state.cycles,
+  }
+}
+
+/**
+ * Make sure THIS process has a live timer, starting one if it does not.
+ *
+ * This is the belt to apply()'s braces: a hot reload can re-register the tools
+ * without re-running the plugin, and then the tool face is new while no timer
+ * exists. Any tool call that needs the watchdog calls this, so the first call heals
+ * the process instead of leaving it silently unwatched.
+ * @param deps - watchdog dependencies.
+ * @param exec - the run context the board writes should carry.
+ * @param onError - called with a failed cycle, for the host log.
+ * @returns the handle, or undefined when the timer is disabled.
+ */
+export function ensureWatchdog(
+  deps: WatchdogDeps,
+  exec: unknown,
+  onError?: (error: unknown) => void,
+): WatchdogHandle | undefined {
+  const existing = instances.get(deps.auditDir())
+  const seconds = readPollSeconds(deps.config())
+  if (existing !== undefined && existing.state.pollSeconds === seconds && seconds > 0) return {
+    stop: (reason?: string) => {
+      clearInterval(existing.handle)
+      existing.state.stoppedReason = reason ?? 'stopped'
+      existing.state.disposeCount = (existing.state.disposeCount ?? 0) + 1
+      instances.delete(deps.auditDir())
+      void writeStateFile(deps, existing.state)
+    },
+    cycles: () => existing.state.cycles,
+  }
+  return startWatchdog(deps, exec, onError)
+}
+
+/** The answer to "is the watchdog running, and if not, why not?". */
+export interface WatchdogHealth {
+  pid: number
+  pollSeconds: number
+  watchdogStarted: boolean
+  cycles: number
+  lastPollAt?: number
+  lastPollAgoMs?: number
+  lastError?: string
+  appliedAt?: number
+  applyCount?: number
+  stoppedReason?: string
+  disposeCount?: number
+  nonTerminalSubtasks: number
+  restartSuspected: boolean
+  /** The rules that fired, in words, so the verdict is never a bare boolean. */
+  restartReasons: string[]
+  stateFile: string
+  /** Whether the state came from this process or only from the file on disk. */
+  stateSource: 'memory' | 'file' | 'none'
+}
+
+/**
+ * Judge the watchdog itself.
+ *
+ * Rules (all of them are ORed; each one adds its own sentence to restartReasons):
+ * - `watchdog-not-started`: pollSeconds > 0 but this process has no timer;
+ * - `poll-overdue`: a non-terminal subtask exists and the last poll is older than
+ *   3 x pollSeconds, so work is waiting on a timer that is not coming;
+ * - `watchdog-stopped`: the timer was explicitly stopped (a hot reload disposes it)
+ *   while a timer is still configured.
+ * With `pollSeconds: 0` none of them can fire: a disabled watchdog is healthy.
+ * @param deps - watchdog dependencies.
+ * @param nonTerminalSubtasks - how many subtasks still need watching.
+ * @returns the health record.
+ */
+export async function watchdogHealth(deps: WatchdogDeps, nonTerminalSubtasks: number): Promise<WatchdogHealth> {
+  const seconds = readPollSeconds(deps.config())
+  const instance = instances.get(deps.auditDir())
+  // The file is always consulted: "when did the store last get polled" is a property
+  // of the store, not of this process, and a restart must not look like a stall or
+  // hide one.
+  const fromFile = await readStateFile(deps)
+  const memory = instance?.state
+  const state = memory ?? fromFile
+  const now = Date.now()
+  const candidates = [memory?.lastPollAt, fromFile?.lastPollAt].filter((value): value is number => typeof value === 'number')
+  const lastPollAt = candidates.length === 0 ? undefined : Math.max(...candidates)
+  const lastPollAgoMs = lastPollAt === undefined ? undefined : now - lastPollAt
+  const started = instance !== undefined
+  const reasons: string[] = []
+  if (seconds > 0 && !started) {
+    reasons.push('watchdog-not-started: pollSeconds=' + seconds + ' but this process has no timer (pid ' + process.pid + ')')
+  }
+  if (seconds > 0 && nonTerminalSubtasks > 0 && lastPollAgoMs !== undefined && lastPollAgoMs > seconds * 3000) {
+    reasons.push('poll-overdue: ' + nonTerminalSubtasks + ' subtask(s) still need watching and the last poll was ' + Math.round(lastPollAgoMs / 1000) + 's ago (> 3 x ' + seconds + 's)')
+  }
+  if (seconds > 0 && state?.stoppedReason !== undefined && state.stoppedReason !== 'restarted') {
+    reasons.push('watchdog-stopped: ' + state.stoppedReason)
+  }
+  return {
+    pid: process.pid,
+    pollSeconds: seconds,
+    watchdogStarted: started,
+    cycles: instance?.state.cycles ?? 0,
+    ...(lastPollAt === undefined ? {} : { lastPollAt, lastPollAgoMs }),
+    ...(state?.lastError === undefined ? {} : { lastError: state.lastError }),
+    ...(state?.appliedAt === undefined ? {} : { appliedAt: state.appliedAt }),
+    ...(state?.applyCount === undefined ? {} : { applyCount: state.applyCount }),
+    ...(state?.stoppedReason === undefined ? {} : { stoppedReason: state.stoppedReason }),
+    ...(state?.disposeCount === undefined ? {} : { disposeCount: state.disposeCount }),
+    nonTerminalSubtasks,
+    restartSuspected: reasons.length > 0,
+    restartReasons: reasons,
+    stateFile: watchdogStatePath(deps),
+    stateSource: instance === undefined ? (fromFile === undefined ? 'none' : 'file') : 'memory',
   }
 }

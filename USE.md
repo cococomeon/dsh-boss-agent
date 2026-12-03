@@ -118,11 +118,14 @@
 | --- | --- | --- |
 | 他说「工区都被占了」 | 那几个工地都有别的会话在用 | 关掉占用的会话，或让他换产品／指定工地 |
 | 子会话起来了，但那个工地的会话列表里没有 | 那个目录没被登记成 DSH 工作区 | 让他换一个已登记的工地，或先把目录登记成工作区 |
-| 一直显示在干，很久没动静 | 工人没输出了 | 超过 15 分钟会标「停滞」；可以让他催一句，或直接停掉 |
+| 一直显示在干，很久没动静 | 工人没输出了 | 后台每 30 秒会自己巡检：会话没了、回合结束却没交验收单，会**立刻**记成失败（带原因）；只是没动静会标「停滞」。可以让他催一句，或直接停掉 |
+| 任务板上的状态跟他说的一致吗？ | 卡上有 `boss:running` / `boss:failed` 这类标签，父卡有 `boss:progress=已完成/总数` | 不信的话让他 `boss_health({})`：`watchdogStarted`、`cycles`、`lastPollAgoMs`、`lastError` 一眼就能看出巡检活没活 |
+| 他说不知道 boss_ 工具（工具不见了） | 插件没加载上 | `touch ~/.dsh/profiles/web/cordis.patch.yml` 等几秒；还不行再重启 `dsh web` |
+| **改了带定时器的版本后，看板不动了** | `touch` 热加载只重新注册工具，**不会**把后台定时器跑起来 | **必须重启 `dsh web`**。着急的话先让他调一次 `boss_health({})`，它会顺手把定时器拉起来 |
 | 验收单一直拿不到 | 工人没按格式交结果 | 让他补一句「按格式交验收单」；或停掉重派 |
 | 他说「还不能收尾」 | 还有队在跑、或在等你回答问题 | 看列出的阻塞项，逐个答或停 |
 | 任务板上同一个子卡出现两条执行记录 | 老版本的问题，已修 | 现在同一张卡只留一条记录 |
-| 他说不知道 boss_ 工具（工具不见了） | 插件没加载上 | `touch ~/.dsh/profiles/web/cordis.patch.yml` 等几秒；还不行再重启 `dsh web` |
+
 
 ---
 
@@ -170,6 +173,8 @@ boss_collect({ subtaskId: "sub-…" })         // 验收单 + 越界检查 + 分
 boss_inbox({})                               // 谁在等你回答（含已干完但问题还开着的）
 boss_answer({ subtaskId: "sub-…", answer: "换 cmcspace3，可以" })
 boss_close({ subtaskId: "sub-…" })           // 不想等了，停掉（注意：会记成失败）
+boss_watch({ taskKey: 'kd-20261203-1' })   // 等变化（有动静立刻回来，没动静等到超时）
+boss_health({})                              // 巡检活没活：cycles / lastPollAgoMs / lastError / restartSuspected
 boss_summary({ taskKey: "kd-20261203-1" })   // 整笔任务的收口视图 + 能不能收尾
 boss_finish({ taskKey: "kd-20261203-1" })    // 真正收尾，关掉父卡
 ```

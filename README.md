@@ -38,7 +38,7 @@ M3 收尾三件事：①**降级通道**（`fallback: "board"`：网关不可用
 构建脚本先找本包 `node_modules` 里的 esbuild，找不到再找同级 `dsh-task-board/node_modules`，因此不联网也能编。
 二次构建产物字节一致（README 末尾给了校验命令）。
 
-## 九个宿主工具（+ worker 的两个）
+## 十个宿主工具（+ worker 的两个）
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
@@ -49,6 +49,7 @@ M3 收尾三件事：①**降级通道**（`fallback: "board"`：网关不可用
 | `boss_answer` | `{ subtaskId, answer, questionId? }` | 回答问题：答复以**一条 user message** 投进该子会话（`session/prompt`），问题标 `answered`、子任务回 `running`，worker 从停下的地方继续。无问题可答 → `no-open-question`；已让位的子任务拒绝作答 |
 | `boss_inbox` | `{ taskKey? }` | 汇总所有在等答复的问题（按任务分组，带 questionId / 子任务 / 产品 / 工区 / 等待时长 / 上下文 / options），boss 拿它一次问用户 |
 | `boss_summary` | `{ taskKey }` | 整任务收尾视图：父卡、每子任务的状态/回报摘要/越界/分支核对/待答问题/最后活动时间、`counts`，以及 `readyToClose` 判定 |
+| `boss_health` | `{}` | **只读**：巡检活没活。给出 pollSeconds / watchdogStarted / cycles / lastPollAt / lastPollAgoMs / lastError / appliedAt / applyCount / stoppedReason / disposeCount / nonTerminalSubtasks / pid，以及 restartSuspected 与 restartReasons（watchdog-not-started / poll-overdue / watchdog-stopped）。本进程没有定时器时它顺手启动一个 |
 | `boss_watch` | `{ taskKey?, subtaskId?, timeoutMs? }` | **长轮询**：第一次调用建立基线并立即返回（`baseline:true`），之后有变化立刻返回变化列表（`added/removed/state/question/report/card`），没变化就等到 `timeoutMs`（默认 60s，上限 300s）返回 `timedOut:true`。每次等待里跑的是与巡检**同一套**判定，所以 worker 不回调也能被发现 |
 | `boss_finish` | `{ taskKey, summary? }` | 按 `readyToClose` 收尾整笔任务：false 时**拒绝** \(`not-ready` + 阻塞项列表\)；true 时把父卡经 `record-external-outcome` 落终态——**没有 failed/blocked 才 succeeded**，否则 failed 并把失败摘要写进 summary。子卡终态由 `boss_collect`/`boss_report` 落，不在这里 |
 
@@ -194,6 +195,45 @@ M4 增加三个：`poll`（每轮一条汇总：扫描数/变化数）、`state-
 硬约束（已在实现里处理，改的时候别踩）：`register()` 同 id 重复会抛 `Duplicate agent preset`，因此把返回的
 disposer 交给 `ctx.effect`，HMR 重挂时先释放；preset 内若有 provider 服务行必须包在带 `isolate` 的 group 里
 （本插件没有这种行）。
+
+## 巡检到底在不在跑：boss_health 与状态文件（M4.1）
+
+问题是「查不出来」：定时器在没有活可干时本来就安静，而循环抛异常只走到 console.warn——两边都看不见。现在有三处可查：
+
+1. **每轮一条 poll 审计**（actor: watchdog，带 scanned / skipped / changed / cycles / pollSeconds），不再只在「有事发生」时才写。
+2. **状态文件** `~/.dsh/boss-agent/watchdog-state.json`：pid、appliedAt、applyCount（本进程内被 apply 几次）、cycles、
+   lastPollAt、lastError、pollSeconds、stoppedReason、disposeCount。换了进程也能回答「上一次巡检是什么时候」。
+3. **boss_health({})**（只读工具）把上面这些连同判定一起给出来。
+
+```json
+{ "ok": true, "pid": 44070, "pollSeconds": 30, "watchdogStarted": true, "cycles": 12,
+  "lastPollAt": 1796301234000, "lastPollAgoMs": 4210, "appliedAt": 1796301000000, "applyCount": 1,
+  "nonTerminalSubtasks": 3, "restartSuspected": false, "restartReasons": [],
+  "stateSource": "memory", "stateFile": "/Users/…/.dsh/boss-agent/watchdog-state.json" }
+```
+
+### restartSuspected 的判据（三条，任一成立即 true，restartReasons 写明是哪条）
+
+| 规则 | 含义 |
+| --- | --- |
+| watchdog-not-started | pollSeconds > 0 但本进程没有定时器——工具面是新的、定时器没起来 |
+| poll-overdue | 还有非终态子任务，且上次巡检早于 3 × pollSeconds |
+| watchdog-stopped | 定时器被显式停掉（热重载 dispose 就会这样）而配置仍要求巡检 |
+
+pollSeconds: 0 时三条都不会成立：关掉的巡检是健康的，不是故障。
+
+### 循环抛异常时
+
+- 写 watchdog-error 审计事件（error 原文 + stack 前 8 行），同时把摘要放进状态文件的 lastError；
+- console.warn 留着，但它不再是唯一出口；
+- 下一轮成功后 lastError 自动清空，boss_health 能看出「出过错、已恢复」。
+
+### 自愈与生效方式（重要）
+
+- startWatchdog 是**幂等**的：同一个 store 上重复启动会先停旧的再起新的（applyCount +1），不会出现两个定时器双写。
+- **touch 热加载只重新注册工具，不会把后台定时器跑起来。** 任何需要巡检的工具调用（boss_status / boss_collect /
+  boss_summary / boss_inbox / boss_finish / boss_watch / boss_health）都会顺手 ensureWatchdog，所以「第一次调用就把
+  定时器拉起来」；但**升级到带定时器的版本后，正确做法仍然是重启 dsh web**，热加载只是不让你卡死。
 
 ## 配置
 

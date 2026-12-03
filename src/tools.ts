@@ -15,7 +15,7 @@ import { appendAudit } from './audit.ts'
 import { turnClosed, type BossGateway, type SessionEvent } from './gateway.ts'
 import { readAuditFile, readLedgerSerialized, updateLedger, writeAuditFile, type BossLedger, type BossTaskRecord, type CloseRecord, type SubtaskBaseline, type SubtaskRecord, type SubtaskState } from './ledger.ts'
 import { openQuestions, questionView } from './questions.ts'
-import { cardFacts, projectParent, projectSubtask, runPoll, waitForChanges, type PollChange } from './watchdog.ts'
+import { cardFacts, ensureWatchdog, projectParent, projectSubtask, runPoll, waitForChanges, watchdogHealth, type PollChange } from './watchdog.ts'
 import { buildTaskBook, buildTaskCore, sessionTitle } from './prompt.ts'
 import { BOSS_TAG, parentTag, type BoardBridge, type ToolRegistryFace } from './board.ts'
 import { diffAgainstBaseline, insideBoundary, readGitState, type GitState } from './git.ts'
@@ -32,6 +32,7 @@ export const BOSS_TOOL_NAMES = [
   'boss_summary',
   'boss_finish',
   'boss_watch',
+  'boss_health',
 ] as const
 
 /** Unconstrained JSON the tools return (their output schema is the JSON node). */
@@ -366,7 +367,38 @@ export function buildBossTools(deps: BossToolDeps): ToolDefinition[] {
     buildSummaryTool(deps),
     buildFinishTool(deps),
     buildWatchTool(deps),
+    buildHealthTool(deps),
   ]
+}
+
+
+
+/** The watchdog summary every reader needs: cheap, and impossible to forget. */
+async function healthSummary(deps: BossToolDeps, ledger: BossLedger): Promise<Record<string, unknown>> {
+  const nonTerminal = Object.values(ledger.subtasks ?? {})
+    .filter(record => record !== undefined && !['done', 'failed', 'blocked', 'yielded'].includes(record.state)).length
+  const health = await watchdogHealth(deps, nonTerminal)
+  return {
+    pollSeconds: health.pollSeconds,
+    watchdogStarted: health.watchdogStarted,
+    cycles: health.cycles,
+    lastPollAgoMs: health.lastPollAgoMs ?? null,
+    ...(health.lastError === undefined ? {} : { lastError: health.lastError }),
+    restartSuspected: health.restartSuspected,
+    ...(health.restartReasons.length === 0 ? {} : { restartReasons: health.restartReasons }),
+  }
+}
+
+/** Start the timer if this process has none; never let that break a tool call. */
+function ensureWatchdogFor(deps: BossToolDeps, exec: unknown): ReturnType<typeof ensureWatchdog> {
+  try {
+    return ensureWatchdog(deps, exec, (error: unknown) => {
+      console.warn('[dsh-boss-agent] watchdog cycle failed: ' + messageOf(error))
+    })
+  } catch (error) {
+    console.warn('[dsh-boss-agent] watchdog could not be started: ' + messageOf(error))
+    return undefined
+  }
 }
 
 /**
@@ -383,6 +415,7 @@ async function refreshLedger(
   deps: BossToolDeps,
   exec: unknown,
 ): Promise<{ ledger: BossLedger; flipped: string[]; yielded: string[]; notes: string[]; changed: PollChange[]; warnings: string[] }> {
+  ensureWatchdogFor(deps, exec)
   const report = await runPoll(deps, exec, { source: 'tool' })
   return { ledger: report.ledger, flipped: report.flipped, yielded: report.yielded, notes: report.notes, changed: report.changed, warnings: report.warnings }
 }
@@ -960,6 +993,7 @@ function buildStatusTool(deps: BossToolDeps): ToolDefinition {
       }
       return json({
         ok: true,
+        health: await healthSummary(deps, refresh.ledger),
         count: rows.length,
         subtasks: rows,
         ...(refresh.flipped.length === 0 ? {} : { waitingExpired: refresh.flipped }),
@@ -1502,6 +1536,7 @@ function buildSummaryTool(deps: BossToolDeps): ToolDefinition {
         pending,
         yielded,
         readyToClose,
+        health: await healthSummary(deps, ledger),
         verdict: readyToClose ? '可以收尾：全部子任务都已结束（失败项与让位项列在上面）' : '还不能收尾：还有 ' + blocking + ' 项在进行 / 待答 / 停滞',
         verdictRule: VERDICT_RULE,
         ...(refresh.flipped.length === 0 ? {} : { waitingExpired: refresh.flipped }),
@@ -1644,6 +1679,51 @@ function buildWatchTool(deps: BossToolDeps): ToolDefinition {
         timeoutMs,
       )
       return json({ ok: true, ...result })
+    },
+  })
+}
+
+
+function buildHealthTool(deps: BossToolDeps): ToolDefinition {
+  return defineTool({
+    name: 'boss_health',
+    description: [
+      'Read-only: is the boss watchdog actually running in THIS process, and if not, why not.',
+      'Returns pollSeconds, watchdogStarted, cycles, lastPollAt/lastPollAgoMs, lastError (the last cycle failure verbatim),',
+      'appliedAt, applyCount, stoppedReason, disposeCount, nonTerminalSubtasks, pid, plus restartSuspected with the',
+      'restartReasons that fired (watchdog-not-started / poll-overdue / watchdog-stopped).',
+      'It starts the timer if this process has none (pollSeconds > 0), so a hot reload that re-registered the tools',
+      'without re-applying the plugin is healed by the first call instead of staying silently unwatched.',
+      'Use it when the board and the ledger disagree, or after upgrading a build that carries a timer.',
+    ].join(' '),
+    parameters: {},
+    output: { schema: { type: 'json' }, render: renderJson },
+    async execute(_args, exec) {
+      const startedBefore = ensureWatchdogFor(deps, exec) !== undefined
+      // A broken ledger is precisely when this record matters, so a read failure must
+      // not turn the health check itself into an error.
+      let ledger: BossLedger | undefined
+      let ledgerError: string | undefined
+      try {
+        ledger = await readLedgerSerialized(deps.ledgerPath())
+      } catch (error) {
+        ledgerError = messageOf(error)
+      }
+      const subtasks = Object.values(ledger?.subtasks ?? {}).filter(record => record !== undefined)
+      const nonTerminal = subtasks.filter(record => !['done', 'failed', 'blocked', 'yielded'].includes(record.state)).length
+      const health = await watchdogHealth(deps, nonTerminal)
+      return json({
+        ok: true,
+        ...health,
+        startedByThisCall: health.watchdogStarted && !startedBefore,
+        subtasks: subtasks.length,
+        ...(ledgerError === undefined ? {} : { ledgerError }),
+        ledgerPath: deps.ledgerPath(),
+        auditDir: deps.auditDir(),
+        note: health.restartSuspected
+          ? 'the watchdog does not look healthy: read restartReasons. A build that carries a timer only runs after a dsh web restart; touching a file re-registers the tools but not the timer.'
+          : 'the watchdog is running (or deliberately disabled with pollSeconds: 0)',
+      })
     },
   })
 }

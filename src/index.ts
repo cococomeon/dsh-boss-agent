@@ -19,7 +19,7 @@ import { BossGateway, type GatewayFace, type GatewayPeer } from './gateway.ts'
 import { BoardBridge, type ToolRegistryFace } from './board.ts'
 import { buildBossTools, type BossToolDeps } from './tools.ts'
 import { WORKER_PRESET_ID, registerBossPresets, type PresetRegistryFace, type PresetReport } from './presets.ts'
-import { startWatchdog } from './watchdog.ts'
+import { ensureWatchdog, startWatchdog } from './watchdog.ts'
 
 /** Cordis plugin name. */
 export const name = '@linxin666/dsh-boss-agent'
@@ -120,7 +120,10 @@ export function apply(ctx: PluginContext, config?: BossAgentConfig): void {
   if (watchdog !== undefined) {
     try {
       const disposable = ctx as unknown as { effect?: (fn: () => () => void) => void }
-      if (typeof disposable.effect === 'function') disposable.effect(() => () => watchdog.stop())
+      // Disposal is recorded, not silent: a hot reload that stops the timer without
+      // re-applying the row is exactly the failure this round exists to make visible,
+      // and boss_health reads that reason back out of the state file.
+      if (typeof disposable.effect === 'function') disposable.effect(() => () => watchdog.stop('disposed'))
     } catch {
       // Losing the cleanup hook leaks one unref'ed timer until the process exits.
     }
@@ -206,7 +209,8 @@ export { BossGateway } from './gateway.ts'
 export { buildTaskBook, buildTaskCore, sessionTitle } from './prompt.ts'
 export { buildBossTools, BOSS_TOOL_NAMES } from './tools.ts'
 export { judgeLiveness, isSettled, TERMINAL_STATES, type Basis, type LivenessVerdict, type Probe } from './liveness.ts'
-export { runPoll, startWatchdog, waitForChanges, probeSession, cardFacts, projectParent, projectSubtask, stateTag, replyHasReport, type PollChange, type PollReport, type WatchdogDeps } from './watchdog.ts'
+export { setWatchdogFault, watchdogFaultArmed } from './watchdog.ts'
+export { runPoll, startWatchdog, ensureWatchdog, watchdogHealth, watchdogStatePath, waitForChanges, probeSession, cardFacts, projectParent, projectSubtask, stateTag, replyHasReport, type PollChange, type PollReport, type WatchdogDeps, type WatchdogHealth, type WatchdogState } from './watchdog.ts'
 export { BoardBridge, BOSS_TAG, parentTag } from './board.ts'
 export { BOSS_PRESET_ID, WORKER_PRESET_ID, bossComposition, workerComposition, registerBossPresets } from './presets.ts'
 export { buildWorkerTools, WORKER_TOOL_NAMES, callingSessionId } from './worker-tools.ts'

@@ -1,0 +1,21 @@
+# M4.1 smoke overlay (health + error injection). Booted by test/run-m4-smoke.sh with a private
+# DSH home and a private plugin store (DSH_BOSS_AGENT_HOME).
+- id: dsh-pocket
+  disabled: true
+- id: dsh-wechat
+  disabled: true
+- insert:
+    - id: boss-agent
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/lib/index.js
+      config:
+        pollSeconds: 3
+        stallMinutes: 0.05
+        waitingMinutes: 0.2
+        fallback: "none"
+        products:
+          m4:
+            workspaces:
+              - /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/.smoke/m4/a
+              - /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/.smoke/m4/c
+    - id: boss-agent-smoke
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/test/m4-smoke.mjs
