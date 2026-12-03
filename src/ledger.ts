@@ -1,11 +1,14 @@
 /**
  * The boss-agent ledger: ~/.dsh/boss-agent/ledger.json.
  *
- * The schema is the one fixed by the M0 spec and is written verbatim:
- *   { version: 1, tasks: {}, subtasks: { <subtaskId>: { ... } } }
+ * Schema stays `version: 1` across M0 → M1. M1 only ADDS optional fields, so a
+ * ledger written by M0 keeps loading unchanged: {@link readLedger} copies the two
+ * maps verbatim and never validates a record, and every M1 reader treats its
+ * new fields as optional. Deciding otherwise would have meant a migration for a
+ * file whose only consumer is this plugin.
  *
- * Every write is atomic (fresh temp file in the same directory, then rename),
- * so a crash mid-write can never leave a half-written ledger behind. Reads are
+ * Every write is atomic (fresh temp file in the same directory, then rename), so
+ * a crash mid-write can never leave a half-written ledger behind. Reads are
  * serialized against writes through one in-process queue: a dispatch, a status
  * refresh and a collect can overlap inside one Host process.
  *
@@ -18,10 +21,32 @@ import { dirname, join } from 'node:path'
 /** Lifecycle of one dispatched subtask. */
 export type SubtaskState = 'queued' | 'running' | 'waiting_answer' | 'done' | 'failed' | 'blocked' | 'stalled'
 
-/** Git state recorded at dispatch time (M0 records the branch only; see the README gap list). */
+/**
+ * Git state recorded at dispatch time.
+ *
+ * `digest`/`sample` are the SUMMARY M1 keeps in the ledger on purpose: the target
+ * workspaces carry hundreds of uncommitted paths, so the full path list lives in
+ * a per-subtask audit file (`baseline/<subtaskId>.json`) instead of bloating the
+ * ledger. M0 wrote only `branch`/`dirtyFiles`, so both new fields are optional.
+ */
 export interface SubtaskBaseline {
   branch: string
   dirtyFiles: number
+  /** Short hash of the sorted porcelain path list (change detector, not security). */
+  digest?: string
+  /** First few dirty paths, for a human reading the ledger. */
+  sample?: string[]
+  /** Why the snapshot could not be taken (not a git repo, git missing, ...). */
+  reason?: string
+  capturedAt?: number
+}
+
+/** What boss_close actually managed to do. */
+export interface CloseRecord {
+  at: number
+  cancelled: boolean
+  archived: boolean
+  reason?: string
 }
 
 /** One dispatched subtask record. */
@@ -38,18 +63,56 @@ export interface SubtaskRecord {
   baseline: SubtaskBaseline
   result: Record<string, unknown>
   prompt: string
+  /** Task-board card holding this subtask (M1). */
+  cardId?: string
+  /** Task-board parent card of the boss task this subtask belongs to (M1). */
+  parentCardId?: string
+  /** Declared boundary, kept so collect can judge the diff without the caller repeating it (M1). */
+  boundary?: string[]
+  /** Agent preset the child session was composed from (M1). */
+  agentPreset?: string
+  /** Set once the subtask was settled onto the task board, so it is settled exactly once (M1). */
+  settled?: { at: number; outcome: 'succeeded' | 'failed'; cardId?: string }
+  /** How boss_close ended it (M1). */
+  closed?: CloseRecord
+  /** Non-fatal problems raised at dispatch time, so a later collect can repeat them (M1). */
+  warnings?: string[]
+}
+
+/**
+ * One boss task: the anchor a family of subtasks shares.
+ *
+ * It exists so several dispatches can land on ONE parent card (the board's own
+ * tree is parent → children, and creating a parent per dispatch would give the
+ * board a pile of one-child parents that say nothing). `taskKey` is caller-
+ * supplied when they already know the task, or generated per dispatch otherwise.
+ */
+export interface BossTaskRecord {
+  taskKey: string
+  title: string
+  goal: string
+  product: string
+  parentCardId?: string
+  createdAt: number
+  updatedAt: number
+  subtaskIds: string[]
 }
 
 /** The whole ledger document. */
 export interface BossLedger {
   version: 1
-  tasks: Record<string, unknown>
+  tasks: Record<string, BossTaskRecord>
   subtasks: Record<string, SubtaskRecord>
 }
 
 /** Absolute path of the ledger: `~/.dsh/boss-agent/ledger.json`. */
 export function defaultLedgerPath(home: string = homedir()): string {
   return join(home, '.dsh', 'boss-agent', 'ledger.json')
+}
+
+/** Absolute directory of the plugin's audit files (baseline snapshots, preset report). */
+export function defaultAuditDir(home: string = homedir()): string {
+  return join(home, '.dsh', 'boss-agent')
 }
 
 /** An empty document. */
@@ -75,7 +138,10 @@ export async function readLedger(path: string = defaultLedgerPath()): Promise<Bo
     if (parsed === null || typeof parsed !== 'object') return emptyLedger()
     return {
       version: 1,
-      tasks: typeof parsed.tasks === 'object' && parsed.tasks !== null ? parsed.tasks : {},
+      // Copied verbatim: M0 left `tasks` empty and never validated it, so an old
+      // document still loads and a partially shaped entry is the caller's problem,
+      // not a reason to refuse the whole ledger.
+      tasks: (typeof parsed.tasks === 'object' && parsed.tasks !== null ? parsed.tasks : {}) as Record<string, BossTaskRecord>,
       subtasks: typeof parsed.subtasks === 'object' && parsed.subtasks !== null ? parsed.subtasks : {},
     }
   } catch {
@@ -107,4 +173,21 @@ export async function updateLedger<T>(
 /** Serialized read of the current document. */
 export function readLedgerSerialized(path: string = defaultLedgerPath()): Promise<BossLedger> {
   return serialized(() => readLedger(path))
+}
+
+/** Write one audit file next to the ledger, atomically. */
+export async function writeAuditFile(path: string, value: unknown): Promise<void> {
+  await mkdir(dirname(path), { recursive: true })
+  const temp = path + '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2)
+  await writeFile(temp, JSON.stringify(value, null, 2) + '\n', 'utf8')
+  await rename(temp, path)
+}
+
+/** Read one audit file, or undefined when it is absent or unreadable. */
+export async function readAuditFile<T>(path: string): Promise<T | undefined> {
+  try {
+    return JSON.parse(await readFile(path, 'utf8')) as T
+  } catch {
+    return undefined
+  }
 }

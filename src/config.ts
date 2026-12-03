@@ -1,9 +1,11 @@
 /**
- * Plugin configuration surface (M0).
+ * Plugin configuration surface (M0 + M1 switches).
  *
- * Shape fixed by the M0 spec:
+ * Shape fixed by the M0 spec, extended by M1 with one switch per new behaviour:
  *   { products: { <name>: { workspaces: string[], model?: {provider,model} } },
- *     bossModel?: {provider,model}, stallMinutes?: number }
+ *     bossModel?: {provider,model}, stallMinutes?: number,
+ *     boardMirror?: boolean, boundaryCheck?: boolean, guardEnabled?: boolean,
+ *     presets?: boolean }
  *
  * Deliberately schema-less: a cordis row hands the raw object through, so the
  * fixture stays dependency-free. Every reader tolerates both a plain value and
@@ -20,7 +22,7 @@ export interface ModelRoute {
 
 /** One product's dispatch targets. */
 export interface ProductConfig {
-  /** Absolute workspace paths, tried in order (M0 uses the first). */
+  /** Absolute workspace paths, tried in order (M1 picks the first live, unoccupied one). */
   readonly workspaces?: readonly string[]
   /** Route the product's subtasks run on, unless the call pins one. */
   readonly model?: ModelRoute
@@ -31,6 +33,14 @@ export interface BossAgentConfig {
   readonly products?: Readonly<Record<string, ProductConfig>>
   readonly bossModel?: ModelRoute
   readonly stallMinutes?: number
+  /** Mirror every dispatch onto the task board as a parent card plus one child card. */
+  readonly boardMirror?: boolean
+  /** Diff the target workspace against its dispatch-time baseline at collect time. */
+  readonly boundaryCheck?: boolean
+  /** Judge workspace occupancy through the workspace guard before dispatching. */
+  readonly guardEnabled?: boolean
+  /** Register the `boss` and `boss-worker` agent presets on activation. */
+  readonly presets?: boolean
 }
 
 /** Stall window used when the row does not configure one. */
@@ -79,4 +89,26 @@ export function readStallMinutes(config: BossAgentConfig | undefined): number {
 /** Read the boss-level default route. */
 export function readBossModel(config: BossAgentConfig | undefined): ModelRoute | undefined {
   return readRoute(config?.bossModel)
+}
+
+/**
+ * Read one ON-by-default feature switch.
+ *
+ * An M1 behaviour that a deployment cannot turn off is a behaviour it cannot
+ * fall back from, so every switch defaults to true and only an explicit
+ * `false` (or the string 'false' / 0, which a YAML row may deliver) disables it.
+ * @param config - the row configuration.
+ * @param key - the switch name.
+ * @returns whether the switch is on.
+ */
+export function readSwitch(
+  config: BossAgentConfig | undefined,
+  key: 'boardMirror' | 'boundaryCheck' | 'guardEnabled' | 'presets',
+): boolean {
+  const raw = plain<unknown>(config?.[key])
+  if (raw === undefined || raw === null) return true
+  if (typeof raw === 'boolean') return raw
+  if (typeof raw === 'number') return raw !== 0
+  if (typeof raw === 'string') return raw.trim().toLowerCase() !== 'false' && raw.trim() !== '0'
+  return true
 }

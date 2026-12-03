@@ -210,13 +210,16 @@ export class BossGateway {
    * @param input - exactly one of `workspaceId` (preferred) or `cwd`.
    * @returns the created session id.
    */
-  async createSession(input: { workspaceId?: string; cwd?: string }): Promise<string> {
+  async createSession(input: { workspaceId?: string; cwd?: string; agentPreset?: string }): Promise<string> {
     if ((input.workspaceId === undefined) === (input.cwd === undefined)) {
       throw new Error('session/create takes exactly one of workspaceId or cwd')
     }
     const created = await this.invoke('session', 'create', {
       ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
       ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+      // The preset is what decides the child's TOOL SURFACE, so pinning it here
+      // is the only place a dispatch can keep the child from seeing boss_*.
+      ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
     }) as { sessionId?: unknown }
     if (typeof created?.sessionId !== 'string' || created.sessionId === '') {
       throw new Error('session/create returned no sessionId')
@@ -279,6 +282,39 @@ export class BossGateway {
       beforeSeq = oldest
     }
     return events.sort((a, b) => a.seq - b.seq)
+  }
+
+  /**
+   * Cancel one session's ACTIVE turn.
+   *
+   * `session/cancel` is the controller's own "stop the running turn, keep the
+   * inbox" call (dsh-api-session-controller descriptor, sourceLocation
+   * packages/api/session-controller/src/index.ts:514). It stops work; it does not
+   * delete or archive the session, and it is what boss_close means by "interrupt".
+   * @param sessionId - the session whose active turn should stop.
+   * @returns whether the controller accepted the cancellation.
+   */
+  async cancelTurn(sessionId: string): Promise<boolean> {
+    const value = await this.invoke('session', 'cancel', { sessionId }) as { accepted?: unknown }
+    return value?.accepted === true
+  }
+
+  /**
+   * Archive one session, optionally stopping its running work first.
+   *
+   * `workspace/archiveSession` with `stopActivity` is the only call in this
+   * deployment that hides a session from the workspace surfaces AND requests a
+   * stop of its turn, descendants, jobs and schedules. Without an explicit
+   * `stopActivity` it refuses while the session is active.
+   * @param sessionId - the session to archive.
+   * @param stopActivity - request the stop instead of being refused as active.
+   * @returns the complete archive set the registry now holds.
+   */
+  async archiveSession(sessionId: string, stopActivity: boolean): Promise<string[]> {
+    const value = await this.invoke('workspace', 'archiveSession', { sessionId, stopActivity }) as { archivedSessionIds?: unknown }
+    return Array.isArray(value?.archivedSessionIds)
+      ? (value.archivedSessionIds as unknown[]).filter((item): item is string => typeof item === 'string')
+      : []
   }
 
   /** The newest assistant message text of one session, or an empty string. */

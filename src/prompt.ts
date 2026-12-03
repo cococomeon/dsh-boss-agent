@@ -90,6 +90,44 @@ export function buildTaskBook(input: TaskBookInput): string {
   ].join('\n')
 }
 
+/** One boss task's inputs, as the parent card records them. */
+export interface TaskCoreInput {
+  taskKey: string
+  title: string
+  product: string
+  goal: string
+}
+
+/**
+ * Render the PARENT card's prompt: the task as a whole.
+ *
+ * The parent is not a second copy of a subtask card — it states what the job is,
+ * names the task key every subtask shares, and says who drives the subtasks. The
+ * first subtask's goal rides along as context because that is the only concrete
+ * statement the plugin has when the caller did not supply one.
+ * @param input - the task identity.
+ * @returns the parent card's prompt.
+ */
+export function buildTaskCore(input: TaskCoreInput): string {
+  return [
+    '# 1. 这次 boss 任务',
+    input.title,
+    '',
+    '# 2. 任务上下文',
+    input.goal.trim(),
+    '',
+    '# 3. 结构',
+    '- 任务标识：' + input.taskKey + '（同一 taskKey 的子任务都挂在这张卡下面）',
+    '- 产品/主题：' + input.product,
+    '- 下面每张子卡是一个执行单元：工作区、分支、边界与回报要求都写在各自子卡的任务书里。',
+    '',
+    '# 4. 谁在驱动',
+    '子任务由 dsh-boss-agent 在目标工作区里各开一个真实会话执行，**不要在看板上手动 run 这些子卡**：',
+    '那会为同一工作区再开一个会话，与 boss 驱动的那个形成双写。',
+    '',
+  ].join('\n')
+}
+
 /** The session title a dispatch renames the child to. */
 export function sessionTitle(product: string, goal: string): string {
   const head = goal.replace(/\s+/g, ' ').trim().slice(0, 40)

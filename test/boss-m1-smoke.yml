@@ -1,0 +1,26 @@
+# M1 capability smoke overlay: mount the delivered plugin row AND a probe that
+# drives it, inside a freshly booted dsh process with a private DSH home and
+# private git sandboxes (see test/run-m1-smoke.sh), on an OS-chosen port.
+#
+# dsh-pocket and dsh-wechat are disabled so this throwaway process never touches
+# the live server's tunnel or WeChat binding.
+#
+# products.walk lists TWO registered sandboxes: the probe occupies the first one,
+# so the dispatch has to skip it and keep walking instead of stopping at
+# candidate #1. Paths live under this checkout's .smoke/ scratch directory.
+- id: dsh-pocket
+  disabled: true
+- id: dsh-wechat
+  disabled: true
+- insert:
+    - id: boss-agent
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/lib/index.js
+      config:
+        stallMinutes: 15
+        products:
+          walk:
+            workspaces:
+              - /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/.smoke/a
+              - /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/.smoke/c
+    - id: boss-agent-smoke
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/test/m1-smoke.mjs

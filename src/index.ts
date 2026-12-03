@@ -1,21 +1,24 @@
 /**
- * dsh-boss-agent (M0): let one "boss" session dispatch work into ANOTHER
- * workspace, as a real new DSH session there, and read its words back.
+ * dsh-boss-agent (M1): let one "boss" session dispatch work into ANOTHER
+ * workspace, mirror it onto the task board, judge it against a baseline, and
+ * reclaim the session when it is done.
  *
- * The plugin registers three tools (boss_dispatch / boss_status / boss_collect),
- * keeps its ledger at ~/.dsh/boss-agent/ledger.json, and drives other workspaces
- * through the in-process TypertGateway exactly as dsh-task-board's
- * HostExecutionRunner does — see src/gateway.ts for the call sites it copies.
- *
- * M0 scope: no task-board integration, no answer channel, no cross-boundary
- * diff. See README.md for the gap list.
+ * The plugin registers four tools (boss_dispatch / boss_status / boss_collect /
+ * boss_close), keeps its ledger at ~/.dsh/boss-agent/ledger.json plus audit
+ * files beside it, drives other workspaces through the in-process
+ * TypertGateway exactly as dsh-task-board's HostExecutionRunner does (see
+ * src/gateway.ts), and owns two agent presets (`boss`, `boss-worker`).
  *
  * @module dsh-boss-agent
  */
+import { join } from 'node:path'
 import type { BossAgentConfig } from './config.ts'
-import { defaultLedgerPath } from './ledger.ts'
+import { readSwitch } from './config.ts'
+import { defaultAuditDir, defaultLedgerPath, writeAuditFile } from './ledger.ts'
 import { BossGateway, type GatewayFace, type GatewayPeer } from './gateway.ts'
-import { buildBossTools } from './tools.ts'
+import { BoardBridge, type ToolRegistryFace } from './board.ts'
+import { buildBossTools, type BossToolDeps } from './tools.ts'
+import { WORKER_PRESET_ID, registerBossPresets, type PresetRegistryFace, type PresetReport } from './presets.ts'
 
 /** Cordis plugin name. */
 export const name = '@linxin666/dsh-boss-agent'
@@ -28,13 +31,16 @@ export const name = '@linxin666/dsh-boss-agent'
 export const inject = ['tools']
 
 /** The agent-tool registry face this plugin registers into. */
-interface ToolRegistry {
+interface ToolRegistry extends ToolRegistryFace {
   register(definition: unknown): () => void
 }
 
 /** The narrow plugin context this module touches. */
 interface PluginContext {
   get(name: string): unknown
+  provide?(name: string, value: unknown): () => void
+  effect?(callback: () => () => void): unknown
+  inject?(names: readonly string[], callback: (scoped: unknown) => unknown): unknown
 }
 
 /** Read one service without asserting its presence. */
@@ -82,22 +88,110 @@ export function apply(ctx: PluginContext, config?: BossAgentConfig): void {
     return new BossGateway(face, currentPeer())
   }
 
-  const deps = {
-    config: () => config,
-    gateway,
-    ledgerPath: () => defaultLedgerPath(),
-  }
-
   const registry = service<ToolRegistry>(ctx, 'tools')
   if (registry === undefined || typeof registry.register !== 'function') {
     throw new Error('the tools registry is not available; boss tools cannot be registered')
   }
+
+  const board = new BoardBridge(() => service<ToolRegistryFace>(ctx, 'tools'))
+  const auditDir = defaultAuditDir()
+  const presetState: { ids?: { worker: string }; report?: PresetReport } = {}
+
+  const deps: BossToolDeps = {
+    config: () => config,
+    gateway,
+    ledgerPath: () => defaultLedgerPath(),
+    auditDir: () => auditDir,
+    board: () => board,
+    tools: () => service<ToolRegistryFace>(ctx, 'tools'),
+    presetIds: () => presetState.ids,
+  }
+
   for (const definition of buildBossTools(deps)) registry.register(definition)
+
+  // The preset-mounted adapter rows (and anything else that needs the boss
+  // host face without the row's config) resolve it here. Published both on this
+  // context and on the root for the same reason dsh-workspace-guard does: a
+  // preset's standing scope reads upwards, and which form resolves is not worth
+  // it to guess at.
+  const face = {
+    config: () => config,
+    gateway,
+    ledgerPath: defaultLedgerPath(),
+    auditDir,
+    board,
+    tools: () => service<ToolRegistryFace>(ctx, 'tools'),
+    presetIds: () => presetState.ids,
+    presetsReport: () => presetState.report,
+  }
+  const publish = (target: unknown): void => {
+    try {
+      const provider = target as { provide?: (name: string, value: unknown) => () => void }
+      if (typeof provider.provide === 'function') provider.provide('bossAgent', face)
+    } catch {
+      // Already published by an earlier generation of this row, or this
+      // context refuses the name: the tools still work, so this is not fatal.
+    }
+  }
+  publish(ctx)
+  publish((ctx as { root?: unknown }).root)
+
+  // Preset registration is deferred: register() mounts a whole composition and
+  // awaits its settlement, and doing that inside this row's own activation would
+  // make the settlement wait on us.
+  const workerPluginUrl = new URL('./preset-worker.js', import.meta.url).href
+  const finish = (report: PresetReport): PresetReport => {
+    presetState.report = report
+    // Only a preset that really registered may be pinned on a child session:
+    // naming an absent preset makes session/create refuse the dispatch.
+    if (report.registered.some(entry => entry.id === WORKER_PRESET_ID && entry.ok)) {
+      presetState.ids = { worker: WORKER_PRESET_ID }
+    }
+    void writeAuditFile(join(auditDir, 'presets.json'), report).catch(() => undefined)
+    const failed = report.registered.filter(entry => !entry.ok)
+    for (const entry of failed) console.warn('[dsh-boss-agent] preset ' + entry.id + ' was NOT registered: ' + (entry.reason ?? 'unknown reason'))
+    return report
+  }
+  if (!readSwitch(config, 'presets')) {
+    finish({ at: Date.now(), registered: [] })
+  } else {
+    const start = (hostCtx: PluginContext): void => {
+      const presets = service<PresetRegistryFace>(hostCtx, 'agentPresets')
+      const onDispose = (dispose: () => void): void => {
+        if (typeof hostCtx.effect === 'function') hostCtx.effect(() => () => { void dispose() })
+      }
+      const timer = setTimeout(() => {
+        void registerBossPresets({ registry: presets, workerPluginUrl, onDispose })
+          .then(finish)
+          .catch((error: unknown) => {
+            finish({ at: Date.now(), registered: [{ id: 'boss', ok: false, reason: String(error) }] })
+          })
+      }, 0)
+      void timer
+    }
+    if (typeof ctx.inject === 'function') {
+      try {
+        ctx.inject(['agentPresets'], scoped => {
+          start((scoped ?? ctx) as PluginContext)
+          return () => undefined
+        })
+      } catch {
+        start(ctx)
+      }
+    } else {
+      start(ctx)
+    }
+  }
 }
 
 export { BossGateway } from './gateway.ts'
-export { buildTaskBook, sessionTitle } from './prompt.ts'
+export { buildTaskBook, buildTaskCore, sessionTitle } from './prompt.ts'
 export { buildBossTools, BOSS_TOOL_NAMES } from './tools.ts'
-export { defaultLedgerPath, readLedger, writeLedger, updateLedger } from './ledger.ts'
+export { BoardBridge, BOSS_TAG, parentTag } from './board.ts'
+export { BOSS_PRESET_ID, WORKER_PRESET_ID, bossComposition, workerComposition, registerBossPresets } from './presets.ts'
+export { readGitState, diffAgainstBaseline, insideBoundary } from './git.ts'
+export { selectWorkspace, judgeWorkspace } from './selection.ts'
+export { defaultAuditDir, defaultLedgerPath, readLedger, writeLedger, updateLedger } from './ledger.ts'
 export type { BossAgentConfig, ModelRoute, ProductConfig } from './config.ts'
-export type { SubtaskRecord, BossLedger, SubtaskState } from './ledger.ts'
+export type { SubtaskRecord, BossLedger, SubtaskState, SubtaskBaseline, CloseRecord } from './ledger.ts'
+export type { PresetReport } from './presets.ts'

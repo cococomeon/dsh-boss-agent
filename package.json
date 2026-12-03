@@ -1,11 +1,12 @@
 {
   "name": "@linxin666/dsh-boss-agent",
-  "description": "Boss agent for DSH: dispatch a subtask into ANOTHER workspace by creating a real DSH session there, read its latest output, and collect a structured report back. M0 (runnable smoke build).",
+  "description": "Boss agent for DSH: dispatch a subtask into ANOTHER workspace as a real DSH session composed from the boss-worker preset, mirror it onto the task board, judge boundary/branch drift against a dispatch-time baseline, and reclaim the session. M1 (single-product end to end).",
   "version": "0.1.0",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
+    "./preset-worker": "./lib/preset-worker.js",
     "./src/*": "./src/*",
     "./package.json": "./package.json"
   },

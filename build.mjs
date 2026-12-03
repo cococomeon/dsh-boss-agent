@@ -37,7 +37,7 @@ if (esbuildPath === undefined) {
 const esbuild = await import(pathToFileURL(esbuildPath).href)
 
 const result = await esbuild.build({
-  entryPoints: [join(SRC, 'index.ts'), join(SRC, 'gateway.ts')],
+  entryPoints: [join(SRC, 'index.ts'), join(SRC, 'gateway.ts'), join(SRC, 'preset-worker.ts')],
   outdir: LIB,
   bundle: true,
   format: 'esm',
@@ -53,6 +53,6 @@ const externals = new Set()
 for (const output of Object.values(result.metafile.outputs)) {
   for (const imported of output.imports ?? []) if (imported.external) externals.add(imported.path)
 }
-console.log('[dsh-boss-agent] built lib/index.js + lib/gateway.js')
+console.log('[dsh-boss-agent] built lib/index.js + lib/gateway.js + lib/preset-worker.js')
 console.log('[dsh-boss-agent] esbuild: ' + esbuildPath)
 console.log('[dsh-boss-agent] external: ' + [...externals].sort().join(', '))
