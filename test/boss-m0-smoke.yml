@@ -1,0 +1,19 @@
+# M0 capability smoke overlay: mount the delivered plugin row AND a probe that
+# drives it, inside a freshly booted dsh process (web profile, OS-chosen port).
+#
+# dsh-pocket and dsh-wechat are disabled so this throwaway process never touches
+# the live server's tunnel or WeChat binding.
+- id: dsh-pocket
+  disabled: true
+- id: dsh-wechat
+  disabled: true
+- insert:
+    - id: boss-agent
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/lib/index.js
+      config:
+        products:
+          smoke:
+            workspaces:
+              - /tmp/boss-m0-sandbox
+    - id: boss-agent-smoke
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/test/smoke-plugin.mjs

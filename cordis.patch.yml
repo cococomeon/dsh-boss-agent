@@ -1,0 +1,8 @@
+# dsh-boss-agent bundle patch: inserts the plugin row into a profile roster.
+# Applied as a profile bundle layer (the `dsh.bundle.patch` manifest field).
+# A single local test run can also mount it with
+#   dsh --profile web --patch <overlay.yml> --dump-config
+# where the overlay carries: - insert: [{ id: boss-agent, name: '<this package>' }]
+- insert:
+    - id: boss-agent
+      name: '@linxin666/dsh-boss-agent'
