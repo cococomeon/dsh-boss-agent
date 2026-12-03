@@ -1,4 +1,4 @@
-# dsh-boss-agent — M3（收尾：降级通道、审计、收尾判定、skill）
+# dsh-boss-agent — M4（巡检：boss 侧主动发现，不再等 worker 回调）
 
 让一个「boss」会话把任务派到**另一个工作区**：先判占用、拍基线快照、在任务板上建父卡/子卡，再在那儿新建
 一个真实 DSH 会话（用 `boss-worker` preset 组合）塞进自包含任务书；之后回读输出、做越界/分支差分、把卡
@@ -12,6 +12,12 @@ M2 在此之上再交付四件事：①**反问通道**（worker 只有 `boss_re
 各自独立状态，`boss_summary` 给整任务收尾视图与判定）③**失败不连坐 + 让位**（失败项单独列出；第三方接管
 某张子卡时代码让位，不再驱动也不落它的终态）④**兼容与降级**（旧账本必读、新增字段一律可选、网关/账本失败
 都给明确 reason，不崩不静默）。
+
+M4 修一个真实用户报的设计缺陷：**只靠 worker 回调是不行的**——worker 掉线、回合被打断、会话消失时它不会回调，
+而旧实现只在有人读 boss_status 时才派生状态，于是看板与账本对不上、失败原因也丢了。M4 四件事：
+①**后台巡检 watchdog**（`pollSeconds`，默认 30s，0 关闭）②**活性判定矩阵**（会话没了 / 回合结束却没交回报，**立即**判 failed，不等 15 分钟）
+③**boss_watch 长轮询**（有变化立刻返回，没变化等到超时，boss 不用狂刷）④**看板投影**（子卡 `boss:<状态>` 标签、父卡 `boss:progress=已结束/总数`，
+终态落卡必带失败原因，不再留空）。
 
 M3 收尾三件事：①**降级通道**（`fallback: "board"`：网关不可用时改由任务板级联执行子卡，插件不再自己建会话，
 返回 `mode: "board-fallback"`；网关在派发时死掉也会自动降级并 warning）②**审计日志**（`audit-YYYYMMDD.jsonl`，一行一事件，
@@ -32,7 +38,7 @@ M3 收尾三件事：①**降级通道**（`fallback: "board"`：网关不可用
 构建脚本先找本包 `node_modules` 里的 esbuild，找不到再找同级 `dsh-task-board/node_modules`，因此不联网也能编。
 二次构建产物字节一致（README 末尾给了校验命令）。
 
-## 八个宿主工具（+ worker 的两个）
+## 九个宿主工具（+ worker 的两个）
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
@@ -43,6 +49,7 @@ M3 收尾三件事：①**降级通道**（`fallback: "board"`：网关不可用
 | `boss_answer` | `{ subtaskId, answer, questionId? }` | 回答问题：答复以**一条 user message** 投进该子会话（`session/prompt`），问题标 `answered`、子任务回 `running`，worker 从停下的地方继续。无问题可答 → `no-open-question`；已让位的子任务拒绝作答 |
 | `boss_inbox` | `{ taskKey? }` | 汇总所有在等答复的问题（按任务分组，带 questionId / 子任务 / 产品 / 工区 / 等待时长 / 上下文 / options），boss 拿它一次问用户 |
 | `boss_summary` | `{ taskKey }` | 整任务收尾视图：父卡、每子任务的状态/回报摘要/越界/分支核对/待答问题/最后活动时间、`counts`，以及 `readyToClose` 判定 |
+| `boss_watch` | `{ taskKey?, subtaskId?, timeoutMs? }` | **长轮询**：第一次调用建立基线并立即返回（`baseline:true`），之后有变化立刻返回变化列表（`added/removed/state/question/report/card`），没变化就等到 `timeoutMs`（默认 60s，上限 300s）返回 `timedOut:true`。每次等待里跑的是与巡检**同一套**判定，所以 worker 不回调也能被发现 |
 | `boss_finish` | `{ taskKey, summary? }` | 按 `readyToClose` 收尾整笔任务：false 时**拒绝** \(`not-ready` + 阻塞项列表\)；true 时把父卡经 `record-external-outcome` 落终态——**没有 failed/blocked 才 succeeded**，否则 failed 并把失败摘要写进 summary。子卡终态由 `boss_collect`/`boss_report` 落，不在这里 |
 
 ### 任务板上的父子结构
@@ -129,11 +136,50 @@ waitingMinutes（默认 30）内没人答
      "product":"m3-degraded","workspacePath":"/abs/ws","cardId":"card-1","actor":"boss-agent",
      "mode":"board-fallback","detail":{"cardStatus":"failed"}}
 
-事件类型：`dispatch` / `ask` / `report` / `answer` / `collect` / `close` / `takeover` / `fallback` / `finish`（另留 `error`）。
+事件类型：`dispatch` / `ask` / `report` / `answer` / `collect` / `close` / `takeover` / `fallback` / `finish`，
+M4 增加三个：`poll`（每轮一条汇总：扫描数/变化数）、`state-change`（每个变化一条：from→to + basis + reason）、
+`watch`（谁等到了什么）。`actor` 会写 `watchdog`（定时器）或 `boss_watch`（长轮询里跑的判定），所以
+「这条状态是谁改的」永远可查。
 `actor` 区分 `boss-agent` 与 `boss-worker`，`mode` 区分会话通道与板载通道。写不进去只在 `console.warn` 留一行、
 并把 `audit-write-failed` 当 warning 交回调用方：丢一行审计可以，丢一次派发不行。
 
-## 两个 agent preset
+## 巡检与活性判定（M4）
+
+旧实现是「读时派生」：只有有人调 boss_status/boss_summary 才更新状态。worker 掉线、回合被打断、会话消失时它不会
+回调，于是账本与看板一起停在旧状态。现在有两件事同时成立：
+
+1. **后台定时巡检**（`pollSeconds`，默认 30；`0` 关闭定时器）。每轮对所有非终态子任务跑一遍判定，
+   判定结果写账本 + 投影到卡 + 写审计，**不需要任何人调用工具**。
+2. **每个工具调用也跑同一遍**（boss_status / boss_collect / boss_summary / boss_inbox / boss_finish / boss_watch），
+   所以定时器关掉时不会出现「必须等定时器」的真空期——两边共用 `runPoll()`，不存在两套逻辑。
+
+### 判定矩阵（顺序固定，`src/liveness.ts` `judgeLiveness`）
+
+| # | 条件 | 结论 | basis |
+| --- | --- | --- | --- |
+| 1 | `mode=board-fallback` / 已 `yielded` / 已 `closed` / `done`·`failed`·`blocked` | 一律不改写 | `board-fallback` / `yielded` / `closed` / `terminal` |
+| 2 | `waiting_answer` 但没有 open 问题 | 回 `running`（修脏状态） | `waiting-stale-state` |
+| 3 | `waiting_answer` 且最老问题超 `waitingMinutes` | `stalled`（问题保留） | `waiting-expired` |
+| 4 | 探针失败（网关不可用等） | **不判定**，保持原状态 | `probe-unknown` |
+| 5 | 会话已不存在（`session/not-found`） | `failed`，**立即** | `session-lost` |
+| 6 | 最后一个回合已结束：有 open 问题 | `waiting_answer` | `questions-open` |
+| 7 | 最后一个回合已结束：没有结构化回报 | `failed`，**立即** | `ended-without-report` |
+| 8 | 无新事件超过 `stallMinutes` | `stalled` | `silent` |
+| 9 | 其余 | 不变 | `unchanged` |
+
+第 7 条正是用户报的核心场景：**回合结束却没交回报就是确定失败**，不该再等 15 分钟。判「有没有交回报」看两处：
+账本里的 `result`，或最后一轮回复里能 `JSON.parse` 的代码块——有任一处就不算丢。
+
+### 看板投影（解决「状态对不上」）
+
+- 子卡标签：`boss:running` / `boss:waiting_answer` / `boss:stalled` / `boss:failed` / `boss:done` / `boss:yielded`
+  （只改 `boss:` 开头的托管标签，人与其它插件加的标签、卡片所在的**列**都不动）。
+- 父卡标签：`boss:progress=<已结束>/<总数>`，收尾后追加 `boss:finished`。
+- 终态落卡时 `record-external-outcome` 必带失败原因（`ended-without-report` / `session-lost` / …），
+  任务板把它存在执行记录的 `error` 字段里——**不再留空**，这就是「看不到为什么失败」的修法。
+- 投影失败（看板不可用）只记 warning，不影响判定与调度；每次巡检都会重新对齐，标签被人工改掉也会自愈。
+
+两个 preset
 
 插件激活时用 `ctx.get('agentPresets').register(...)` 自己声明（不需要 profile 加 preset 行）：
 
@@ -163,6 +209,7 @@ disposer 交给 `ctx.effect`，HMR 重挂时先释放；preset 内若有 provide
     stallMinutes: 15
     waitingMinutes: 30     # worker 的问题多久没人答就转 stalled（默认 30，可给小数）
     fallback: "none"       # "none" = 自己建会话；"board" = 交给任务板级联执行（默认 none）
+    pollSeconds: 30        # 后台巡检间隔（秒），0 = 不起定时器（默认 30）
     boardMirror: true      # 任务板父子卡 + record-external-outcome（默认开）
     boundaryCheck: true    # 越界差分（默认开）
     guardEnabled: true     # 工区占用判定（默认开）
@@ -188,6 +235,7 @@ disposer 交给 `ctx.effect`，HMR 重挂时先释放；preset 内若有 provide
 | `guardEnabled` | true | `src/config.ts` `readSwitch(guardEnabled)` | `judgeWorkspace` 占用判定（关掉只判存在性并 warning） |
 | `presets` | true | `src/config.ts` `readSwitch(presets)` | `src/index.ts` 注册两个 preset；`boss_dispatch` 是否钉 `agentPreset` |
 | `fallback` | `"none"` | `src/config.ts` `readFallback` | `src/tools.ts` 通道选择（`finishOnBoard`） |
+| `pollSeconds` | 30 | `src/config.ts` `readPollSeconds` | `src/watchdog.ts` `startWatchdog`（0 = 不起定时器） |
 
 四个开关（`boardMirror` / `boundaryCheck` / `guardEnabled` / `presets`）默认开、只有显式 `false` 才关；
 `fallback` / `waitingMinutes` / `stallMinutes` 是取值项。
@@ -262,6 +310,21 @@ collect 返回 yielded 不再落终态、summary 标注 by）
   执行记录（`execution.sessionId` 非空）；`boss_status`/`boss_collect` 读卡并说明「没有会话、没有结构化回报」；
   卡到终态后 `boss_finish` 落父卡。
 
+### M4 冒烟（两个进程）与只读复核
+
+    ./test/run-m4-smoke.sh     # phase watchdog（pollSeconds 3）+ phase off（pollSeconds 0）
+    ./test/run-m4-audit.sh     # 对真实任务做只读判定：拷账本+会话到私有 home，不写任何东西
+
+- **phase watchdog**：三个断言都**从账本文件与审计文件读**，不调 boss_status（否则工具调用会掩盖「没有定时器」）：
+  ①静默的子任务靠「3 秒没事件」转 `stalled`（basis `silent`，actor `watchdog`）②回合结束却没交回报的子任务
+  立刻转 `failed`（basis `ended-without-report`）③把某子任务的 sessionId 改成不存在的 → 立刻 `failed`（basis `session-lost`）。
+  另外断言 `boss_watch` 的三种形态（基线 / 超时 / 被别的工具改动唤醒）、子卡 `boss:running` → `boss:failed`、
+  父卡 `boss:progress=<已结束>/<总数>`、执行记录里的失败原因非空。
+- **phase off**：`pollSeconds: 0` 时审计里**没有任何 actor=watchdog 的 poll/state-change 行**（`boss_watch` 仍跑判定，
+  这是设计：关掉定时器不等于关掉判定）。
+- 两个 phase 都用 `DSH_BOSS_AGENT_HOME` 把插件自己的账本/审计钉在本次私有 home 里（测试用的窄口子，生产不设），
+  所以冒烟永远不写生产账本。
+
 ## Skill（给人用的用法说明）
 
 仓库里的 `skill/SKILL.md` 就是那份 skill 的源文件（front-matter：`name` + `description`，与本机其它 skill 同格式）。
@@ -279,6 +342,9 @@ collect 返回 yielded 不再落终态、summary 标注 by）
 - **M3 只加不改**：一个新工具（`boss_finish`）、一个配置项（`fallback`）、账本两个可选字段（`mode` / `tasks[].finished`）、
   一个审计文件都（`audit-YYYYMMDD.jsonl`）与 `boss_inbox` 的 `settledOpen` 字段。会话通道派发现在显式返回 `mode: "session"`，
   旧调用方不看这个字段也不受影响；M0/M1/M2 的记录没有 `mode`，一律按会话通道对待。
+- **M4 加巡检**：新工具 `boss_watch`、新配置 `pollSeconds`、失败时在账本里多写 `result.reason`、卡上加 `boss:` 托管标签
+  （只动这一族标签，人与其它插件的标签、卡片所在列都不动）。M0~M3 的记录没有这些字段，一律按旧方式判；
+  关掉定时器（`pollSeconds: 0`）就只剩「工具调用时判定」，即 M3 形态。
 - **默认行为变了两处**（都可配关掉）：派发会建任务板父子卡（`boardMirror`），子会话会用 `boss-worker`
   preset（`presets`）。关掉即回到 M0 形态。
 - **M2 只加不改**：三个新工具（`boss_answer` / `boss_inbox` / `boss_summary`），两个 worker 工具，账本三个可选字段，
@@ -287,26 +353,24 @@ collect 返回 yielded 不再落终态、summary 标注 by）
   里没有 `taskKey`，因此不会被 `boss_summary` 归入任何任务——它只汇总 M2 起派发的子任务，且在这种情况下返回
   `task-not-found` 而不是猜一个分组。
 
-## 已知缺口（M3 之后）
+## 已知缺口（M4 之后）
 
-1. **看板卡片 UI 不做**（明确不做，理由见下）。
-2. **宿主工具仍是全局注册**：任意会话都看得到 `boss_dispatch`；worker 靠掩码行挡住（冒烟断言 worker 面恰好两个）。
-3. **父卡不会自动收尾**：要显式 `boss_finish`；GUI 手动 run 父卡仍会触发级联，插件只会把被接管的子任务标 `yielded`。
-4. **并发上限 / 依赖编排**：`dependsOn`、同产品并发上限、把 inbox 直接接成一次 ask_user_question 都没做。
-5. **让位只到「检测 + 停手」**：不抢占、不回滚、不合并被接管卡上的结果。
-6. **越界差分只到「新增路径」粒度**：已脏文件被再次改动看不出来，要内容级对比得自己做 git diff 快照。
-7. **不自动回滚**：失败项只报告。
-8. **账本锁是进程内串行队列**，不是跨进程文件锁。
-9. **`boss_status` 是同步读**：一次调用按子任务数串行读会话历史（最多 8 页/会话），外加每任务两三个 git 命令。
-10. **归档语义**：`boss_close archive:true` 走 `workspace/archiveSession { stopActivity:true }`，不是「杀死会话」。
-11. **板载通道拿不到结构化回报**：任务板不保存它，所以 `boss_collect` 在 board-fallback 下只给卡状态与执行记录。
+1. **巡检是进程内的**：定时器活在持有账本的那个进程里。多个进程同时巡检会各自判定（写入按 CAS 兜底，不会互相覆盖状态，但会各写一条审计）；进程重启后第一轮巡检会把期间的变化一次性补齐。
+2. **「已归档但还能读到」不单独判**：归档会话若仍可读，靠「回合结束 / 静默」两条兜底；只有读不到才判 `session-lost`。
+3. **投影每轮读一次卡**：子任务多时是每轮 N 次 `task_board_get`；暂时不做批量接口。
+4. **看板卡片 UI 不做**（明确不做，理由见下）。
+5. **宿主工具仍是全局注册**：任意会话都看得到 `boss_dispatch`；worker 靠掩码行挡住（冒烟断言 worker 面恰好两个）。
+6. **父卡不会自动收尾**：要显式 `boss_finish`；GUI 手动 run 父卡仍会触发级联，插件只会把被接管的子任务标 `yielded`。
+7. **并发上限 / 依赖编排**：`dependsOn`、同产品并发上限、把 inbox 接成一次 ask_user_question 都没做。
+8. **让位只到「检测 + 停手」**：不抢占、不回滚、不合并被接管卡上的结果。
+9. **越界差分只到「新增路径」粒度**：已脏文件被再次改动看不出来。
+10. **不自动回滚**：失败项只报告。
+11. **账本锁是进程内串行队列**，不是跨进程文件锁。
+12. **板载通道拿不到结构化回报**：`boss_collect` 在 board-fallback 下只给卡状态与执行记录。
 
 ### 为什么这轮不做看板卡片 UI
 
-本插件是**宿主侧**插件：只注册工具、写账本与审计，不渲染任何前端。要在看板上画 boss 任务的卡片（父子树高亮、
-问题徽标、让位标记），需要改 `dsh-task-board` 的 **client 包**（React 半 + 它自己的 extension seat），那是另一条产品线，
-且会把这轮改动扩散到另一个仓库。当前信息已在工具返回里齐了（`boss_summary` / `boss_inbox`），够人判读。
-
+本插件是**宿主侧**插件：只注册工具、写账本与审计，不渲染任何前端。要在看板上画 boss 任务的卡片（父子树高亮、问题徽标、让位标记），需要改 `dsh-task-board` 的 **client 包**（React 半 + 它自己的 extension seat），那是另一条产品线，也会把这轮改动扩散到另一个仓库。当前信息已在工具返回里齐了（`boss_summary` / `boss_inbox`），加上 M4 的卡标签与 `boss:progress`，看板上已经能读出「谁在跑、谁卡住、谁失败、为什么失败」。
 ## 构建与产物校验
 
 ```bash

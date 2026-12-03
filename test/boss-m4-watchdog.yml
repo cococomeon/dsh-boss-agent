@@ -1,0 +1,22 @@
+# M4 smoke overlay (watchdog on). Booted by test/run-m4-smoke.sh with a private DSH home
+# and private git sandboxes. dsh-pocket / dsh-wechat are disabled so this throwaway
+# process never touches the live server's tunnel or WeChat binding.
+- id: dsh-pocket
+  disabled: true
+- id: dsh-wechat
+  disabled: true
+- insert:
+    - id: boss-agent
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/lib/index.js
+      config:
+        pollSeconds: 3
+        stallMinutes: 0.05
+        waitingMinutes: 0.2
+        fallback: "none"
+        products:
+          m4:
+            workspaces:
+              - /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/.smoke/m4/a
+              - /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/.smoke/m4/c
+    - id: boss-agent-smoke
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/test/m4-smoke.mjs

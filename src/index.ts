@@ -19,6 +19,7 @@ import { BossGateway, type GatewayFace, type GatewayPeer } from './gateway.ts'
 import { BoardBridge, type ToolRegistryFace } from './board.ts'
 import { buildBossTools, type BossToolDeps } from './tools.ts'
 import { WORKER_PRESET_ID, registerBossPresets, type PresetRegistryFace, type PresetReport } from './presets.ts'
+import { startWatchdog } from './watchdog.ts'
 
 /** Cordis plugin name. */
 export const name = '@linxin666/dsh-boss-agent'
@@ -109,6 +110,22 @@ export function apply(ctx: PluginContext, config?: BossAgentConfig): void {
 
   for (const definition of buildBossTools(deps)) registry.register(definition)
 
+  // The watchdog is the whole point of M4: a worker that dies never calls back, so
+  // the boss side has to look. The timer is unref'ed and stops with this row, and
+  // `pollSeconds: 0` disables it while every tool call still applies the same
+  // judgement pass (so nothing can be silently "waiting for the timer").
+  const watchdog = startWatchdog(deps, {}, (error: unknown) => {
+    console.warn('[dsh-boss-agent] watchdog cycle failed: ' + (error instanceof Error ? error.message : String(error)))
+  })
+  if (watchdog !== undefined) {
+    try {
+      const disposable = ctx as unknown as { effect?: (fn: () => () => void) => void }
+      if (typeof disposable.effect === 'function') disposable.effect(() => () => watchdog.stop())
+    } catch {
+      // Losing the cleanup hook leaks one unref'ed timer until the process exits.
+    }
+  }
+
   // The preset-mounted adapter rows (and anything else that needs the boss
   // host face without the row's config) resolve it here. Published both on this
   // context and on the root for the same reason dsh-workspace-guard does: a
@@ -188,6 +205,8 @@ export function apply(ctx: PluginContext, config?: BossAgentConfig): void {
 export { BossGateway } from './gateway.ts'
 export { buildTaskBook, buildTaskCore, sessionTitle } from './prompt.ts'
 export { buildBossTools, BOSS_TOOL_NAMES } from './tools.ts'
+export { judgeLiveness, isSettled, TERMINAL_STATES, type Basis, type LivenessVerdict, type Probe } from './liveness.ts'
+export { runPoll, startWatchdog, waitForChanges, probeSession, cardFacts, projectParent, projectSubtask, stateTag, replyHasReport, type PollChange, type PollReport, type WatchdogDeps } from './watchdog.ts'
 export { BoardBridge, BOSS_TAG, parentTag } from './board.ts'
 export { BOSS_PRESET_ID, WORKER_PRESET_ID, bossComposition, workerComposition, registerBossPresets } from './presets.ts'
 export { buildWorkerTools, WORKER_TOOL_NAMES, callingSessionId } from './worker-tools.ts'

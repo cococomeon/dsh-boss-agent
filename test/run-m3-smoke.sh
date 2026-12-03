@@ -28,6 +28,7 @@ for phase in session board; do
   fi
   echo "=== M3 phase: $phase"
   ( cd "$REPO" && BOSS_SMOKE_M3_PHASE="$phase" BOSS_SMOKE_ROOT="$SCRATCH" DSH_HOME="$SMOKE_HOME" \
+      DSH_BOSS_AGENT_HOME="$SMOKE_HOME/boss-agent" \
       dsh --profile web --patch "test/boss-m3-$phase.yml" --port 0 --no-open )
   code=$?
   echo "SMOKE_EXIT_$phase=$code"

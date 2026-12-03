@@ -24,7 +24,8 @@ if [ -e "$REAL_HOME/.credentials.yaml" ]; then
 fi
 
 cd "$REPO" || exit 1
-BOSS_SMOKE_ROOT="$SCRATCH" DSH_HOME="$SMOKE_HOME" dsh --profile web --patch test/boss-m2-smoke.yml --port 0 --no-open
+BOSS_SMOKE_ROOT="$SCRATCH" DSH_HOME="$SMOKE_HOME" DSH_BOSS_AGENT_HOME="$SMOKE_HOME/boss-agent" \
+  dsh --profile web --patch test/boss-m2-smoke.yml --port 0 --no-open
 status=$?
 echo "SMOKE_EXIT=$status"
 echo "scratch: $SCRATCH"

@@ -66,9 +66,33 @@ boss_answer(subtaskId, questionId, answer)  # 答复以一条 user message 投�
 
 注意 `boss_inbox` 里还有一栏 `settledOpen`：那是**已经回报完的子任务**上遗留的 open 问题。它们不阻塞调度，但说明有人问过没人答——要么补答，要么明确决定不答并记进汇总。
 
+## worker 不回话怎么办（M4）
+
+**不要靠 worker 主动回调**。worker 掉线、会话消失、回合被打断时它不会回调，插件那边已经替你在看着了：
+
+- 后台每 30 秒巡检一次（`pollSeconds`），对所有**非终态**子任务跑同一套判定：
+  - 会话没了 → 立刻 `failed`（`session-lost`）
+  - 回合结束了却没交结构化回报 → 立刻 `failed`（`ended-without-report`）
+  - 问题超时没人答 → `stalled`；长时间没有任何事件 → `stalled`
+- 所以**不必**为了「看看它死没死」去轮询 `boss_status`。要看变化就用长轮询：
+
+```text
+boss_watch({ taskKey })            # 第一次返回 baseline；之后有变化立刻返回，没变化等到超时（默认 60s，上限 300s）
+boss_watch({ subtaskId })          # 只盯一个子任务
+```
+
+变化类型：`added` / `removed` / `state` / `question` / `report` / `card`。
+
+- 看板上的子卡带 `boss:<状态>` 标签（`boss:running` / `boss:waiting_answer` / `boss:stalled` / `boss:failed` / `boss:done`），
+  父卡带 `boss:progress=已结束/总数`，收尾后多一个 `boss:finished`——**看板与账本不会再对不上**。
+- 被判 `failed` 的子任务，`boss_collect` 直接把判定原因（`session-lost` / `ended-without-report`）作为 `reason` 返回；
+  卡上的执行记录也带着同一句话，不用再猜为什么失败。
+- 被判 `stalled` 是真停滞、不是失败：可以 `boss_answer` 追问、`boss_status` 看最后输出，或者直接 `boss_close` 收掉。
+
 ## 怎么收尾
 
 ```text
+boss_watch({ taskKey, timeoutMs })       # 等变化（别狂刷 boss_status）
 boss_collect(subtaskId)              # 逐个收：结构化回报 + 越界 + 分支核对 + 落卡终态
 boss_summary({ taskKey })            # 整笔任务：counts / failures / pending / yielded / readyToClose / verdict
 boss_finish({ taskKey, summary })    # readyToClose=true 才允许；父卡落 succeeded（无 failed/blocked）或 failed

@@ -55,6 +55,12 @@ export interface BossAgentConfig {
    *     the CARD instead of a session. Used when the gateway is unusable.
    */
   readonly fallback?: 'none' | 'board'
+  /**
+   * Watchdog interval in seconds. The watchdog is what makes a dead worker visible
+   * without anybody calling boss_status; `0` turns the timer off (the judgement is
+   * still applied by every tool call).
+   */
+  readonly pollSeconds?: number
 }
 
 /** Stall window used when the row does not configure one. */
@@ -103,6 +109,22 @@ export function readStallMinutes(config: BossAgentConfig | undefined): number {
 /** Read the boss-level default route. */
 export function readBossModel(config: BossAgentConfig | undefined): ModelRoute | undefined {
   return readRoute(config?.bossModel)
+}
+
+/** Watchdog interval used when the row does not configure one. */
+export const DEFAULT_POLL_SECONDS = 30
+
+/**
+ * Read the watchdog interval.
+ * @param config - the row configuration.
+ * @returns seconds, or 0 when the timer is disabled.
+ */
+export function readPollSeconds(config: BossAgentConfig | undefined): number {
+  const raw = plain<unknown>(config?.pollSeconds)
+  if (raw === undefined || raw === null) return DEFAULT_POLL_SECONDS
+  const value = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isFinite(value) || value < 0) return DEFAULT_POLL_SECONDS
+  return value
 }
 
 /** Read the execution channel; anything unrecognised means the normal session path. */

@@ -1,0 +1,12 @@
+# Read-only liveness audit against a COPY of the real ledger and sessions.
+# The boss-agent row itself is DISABLED here: this process must not judge (or write)
+# anything, it only asks the matrix what it WOULD say.
+- id: dsh-pocket
+  disabled: true
+- id: dsh-wechat
+  disabled: true
+- id: boss-agent
+  disabled: true
+- insert:
+    - id: boss-agent-audit
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/test/m4-audit-guess.mjs

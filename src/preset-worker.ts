@@ -41,10 +41,15 @@ const DENIED = [
   'boss_inbox',
   'boss_summary',
   'boss_finish',
+  'boss_watch',
 ]
 
 /** Audit file recording which session the mask was installed for. */
 function auditPath(): string {
+  // Same store as everything else, including the test seam: a smoke must not write
+  // the mask audit of a throwaway process into the live one.
+  const override = process.env.DSH_BOSS_AGENT_HOME
+  if (override !== undefined && override !== '') return join(override, 'worker-tool-mask.json')
   return join(homedir(), '.dsh', 'boss-agent', 'worker-tool-mask.json')
 }
 

@@ -30,7 +30,7 @@ const A = join(SCRATCH, 'a')
 const C = join(SCRATCH, 'c')
 const D = join(SCRATCH, 'd')
 const FREE = join(SCRATCH, 'free')
-const AUDIT = process.env.BOSS_SMOKE_AUDIT ?? join(homedir(), '.dsh', 'boss-agent')
+const AUDIT = process.env.BOSS_SMOKE_AUDIT ?? process.env.DSH_BOSS_AGENT_HOME ?? join(homedir(), '.dsh', 'boss-agent')
 const WAIT_MS = Number(process.env.BOSS_SMOKE_WAIT_MS ?? 240000)
 // Mirrors waitingMinutes: 0.2 in test/boss-m2-smoke.yml.
 const WAITING_MS = 12_000

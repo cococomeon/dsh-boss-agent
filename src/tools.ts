@@ -14,8 +14,8 @@ import { readBossModel, readFallback, readProduct, readStallMinutes, readSwitch,
 import { appendAudit } from './audit.ts'
 import { turnClosed, type BossGateway, type SessionEvent } from './gateway.ts'
 import { readAuditFile, readLedgerSerialized, updateLedger, writeAuditFile, type BossLedger, type BossTaskRecord, type CloseRecord, type SubtaskBaseline, type SubtaskRecord, type SubtaskState } from './ledger.ts'
-import { expireWaiting, openQuestions, questionView } from './questions.ts'
-import { detectTakeover } from './takeover.ts'
+import { openQuestions, questionView } from './questions.ts'
+import { cardFacts, projectParent, projectSubtask, runPoll, waitForChanges, type PollChange } from './watchdog.ts'
 import { buildTaskBook, buildTaskCore, sessionTitle } from './prompt.ts'
 import { BOSS_TAG, parentTag, type BoardBridge, type ToolRegistryFace } from './board.ts'
 import { diffAgainstBaseline, insideBoundary, readGitState, type GitState } from './git.ts'
@@ -31,6 +31,7 @@ export const BOSS_TOOL_NAMES = [
   'boss_inbox',
   'boss_summary',
   'boss_finish',
+  'boss_watch',
 ] as const
 
 /** Unconstrained JSON the tools return (their output schema is the JSON node). */
@@ -112,6 +113,7 @@ function subtaskView(subtaskId: string, record: SubtaskRecord): Record<string, u
     ...(record.parentCardId === undefined ? {} : { parentCardId: record.parentCardId }),
     ...(record.agentPreset === undefined ? {} : { agentPreset: record.agentPreset }),
     ...(record.closed === undefined ? {} : { closed: record.closed }),
+    ...(typeof record.result?.reason === 'string' ? { reason: record.result.reason } : {}),
   }
 }
 
@@ -201,55 +203,6 @@ function isGatewayUnavailable(error: unknown): boolean {
 }
 
 /** What one board-driven card says about its subtask. */
-interface CardFacts {
-  ok: boolean
-  cardStatus?: string
-  /** Mapped subtask state: the board's column, not a session's turn. */
-  state?: SubtaskState
-  executions?: Array<{ result?: string; initiatedBy?: string; external?: boolean; sessionId?: string }>
-  note?: string
-}
-
-/**
- * Read a `board-fallback` subtask's card.
- *
- * In that mode the board executes the card with its OWN session, so this plugin
- * has no session to read and must not pretend otherwise: the column and the
- * execution records are the whole truth. The mapping is deliberately coarse —
- * `todo`/`backlog` mean "not started yet", `running` means somebody is working,
- * and the terminal columns are terminal.
- * @param deps - tool dependencies.
- * @param exec - the calling tool's run context.
- * @param record - the ledger record.
- * @returns the card facts, or a note explaining why there are none.
- */
-async function boardFacts(deps: BossToolDeps, exec: unknown, record: SubtaskRecord): Promise<CardFacts> {
-  if (record.cardId === undefined || record.cardId === '') return { ok: false, note: 'board-fallback subtask has no card id, so its state cannot be read' }
-  const card = await deps.board().readCard(exec, record.cardId) as
-    | { ok?: unknown; task?: { status?: string; executions?: Array<Record<string, unknown>> } }
-    | undefined
-  if (card === undefined || card.task === undefined) return { ok: false, note: 'the subtask card ' + record.cardId + ' could not be read' }
-  const status = typeof card.task.status === 'string' ? card.task.status : ''
-  const mapped: SubtaskState = status === 'done' || status === 'verified'
-    ? 'done'
-    : status === 'failed'
-      ? 'failed'
-      : status === 'running'
-        ? 'running'
-        : 'queued'
-  return {
-    ok: true,
-    cardStatus: status,
-    state: mapped,
-    executions: (card.task.executions ?? []).map(execution => ({
-      ...(typeof execution.result === 'string' ? { result: execution.result } : {}),
-      ...(typeof execution.initiatedBy === 'string' ? { initiatedBy: execution.initiatedBy } : {}),
-      ...(execution.external === true ? { external: true } : {}),
-      ...(typeof execution.sessionId === 'string' ? { sessionId: execution.sessionId } : {}),
-    })),
-  }
-}
-
 /** One subtask's post-hoc guardrails: boundary diff and branch check. */
 interface Verification {
   boundary?: {
@@ -412,122 +365,26 @@ export function buildBossTools(deps: BossToolDeps): ToolDefinition[] {
     buildInboxTool(deps),
     buildSummaryTool(deps),
     buildFinishTool(deps),
+    buildWatchTool(deps),
   ]
 }
 
 /**
- * Read the ledger, flipping overdue waiting subtasks to `stalled`.
+ * Run one judgement pass for a tool call.
  *
- * Every read path (status, inbox, summary, answer) runs this so the waiting
- * window means the same thing wherever a caller looks, and the flip is persisted
- * once instead of being recomputed per tool and disagreeing.
+ * Deliberately a thin wrapper over {@link runPoll}: the watchdog timer, boss_watch
+ * and every read-only tool must apply EXACTLY the same matrix, so there is one
+ * implementation and no second opinion.
  * @param deps - tool dependencies.
- * @returns the ledger plus the ids that flipped on this pass.
+ * @param exec - the calling tool run context.
+ * @returns the ledger after the pass plus what changed.
  */
 async function refreshLedger(
   deps: BossToolDeps,
   exec: unknown,
-): Promise<{ ledger: BossLedger; flipped: string[]; yielded: string[]; notes: string[] }> {
-  const waitingMinutes = readWaitingMinutes(deps.config())
-  const now = Date.now()
-  let flipped: string[] = []
-  const ledger = await updateLedger(deps.ledgerPath(), current => {
-    flipped = expireWaiting(current, waitingMinutes, now)
-    return current
-  })
-  // Board reads cannot run inside the ledger queue, so takeover detection is a
-  // second pass over the document that was just read, persisted once.
-  const found = await markTakeovers(deps, exec, ledger)
-  if (found.marked.length > 0) {
-    await updateLedger(deps.ledgerPath(), current => {
-      for (const id of found.marked) {
-        const target = current.subtasks[id]
-        const source = ledger.subtasks[id]
-        if (target === undefined || source?.yielded === undefined) continue
-        target.yielded = source.yielded
-        target.state = 'yielded'
-        target.lastActivityAt = source.yielded.at
-      }
-    })
-  }
-  // Board-driven records have no session to read: their truth is the CARD column.
-  // Refreshing them here means summary/finish see the same state boss_status does,
-  // instead of a board task that can never become closable until somebody happens
-  // to call boss_status first.
-  const boardUpdates: Array<{ id: string; fromState: SubtaskState; state: SubtaskState }> = []
-  for (const [id, record] of Object.entries(ledger.subtasks ?? {})) {
-    if (record?.mode !== 'board-fallback') continue
-    if (record.yielded !== undefined || record.closed !== undefined) continue
-    const facts = await boardFacts(deps, exec, record).catch(() => undefined)
-    if (facts?.state === undefined || facts.state === record.state) continue
-    boardUpdates.push({ id, fromState: record.state, state: facts.state })
-  }
-  if (boardUpdates.length > 0) {
-    await updateLedger(deps.ledgerPath(), current => {
-      for (const entry of boardUpdates) {
-        const target = current.subtasks[entry.id]
-        if (target === undefined || target.state !== entry.fromState) continue
-        target.state = entry.state
-        target.lastActivityAt = Date.now()
-      }
-    })
-    for (const entry of boardUpdates) {
-      const record = ledger.subtasks[entry.id]
-      if (record !== undefined) record.state = entry.state
-    }
-  }
-
-  return { ledger, flipped, yielded: found.marked, notes: found.notes }
-}
-
-/**
- * Mark every subtask whose card was taken over by someone else.
- *
- * Runs before a caller reads state, because a subtask another party is driving is
- * no longer the boss agent's to refresh, settle or answer: it is `yielded`, and
- * the summary has to say so.
- * @param deps - tool dependencies.
- * @param exec - the calling tool's run context.
- * @param ledger - the ledger to inspect (mutated by the caller's write).
- * @returns the ids that were newly marked, plus any read errors.
- */
-async function markTakeovers(
-  deps: BossToolDeps,
-  exec: unknown,
-  ledger: BossLedger,
-): Promise<{ marked: string[]; notes: string[] }> {
-  const marked: string[] = []
-  const notes: string[] = []
-  for (const [subtaskId, record] of Object.entries(ledger.subtasks ?? {})) {
-    if (record === undefined) continue
-    if (record.yielded !== undefined) continue
-    if (record.state === 'done' || record.state === 'failed' || record.state === 'blocked') continue
-    // A board-fallback subtask is executed BY the board; its execution records are
-    // the intended owner, not a takeover.
-    if (record.mode === 'board-fallback') continue
-    const found = await detectTakeover(deps.board(), exec, record)
-    if (found.error !== undefined) {
-      notes.push(subtaskId + ': ' + found.error)
-      continue
-    }
-    if (found.yielded !== undefined) {
-      record.yielded = found.yielded
-      record.state = 'yielded'
-      record.lastActivityAt = found.yielded.at
-      marked.push(subtaskId)
-      void appendAudit(deps.auditDir(), 'takeover', {
-        subtaskId,
-        ...(record.taskKey === undefined ? {} : { taskKey: record.taskKey }),
-        product: record.product,
-        workspacePath: record.workspacePath,
-        sessionId: record.sessionId,
-        ...(record.cardId === undefined ? {} : { cardId: record.cardId }),
-        actor: found.yielded.by,
-        detail: found.yielded,
-      })
-    }
-  }
-  return { marked, notes }
+): Promise<{ ledger: BossLedger; flipped: string[]; yielded: string[]; notes: string[]; changed: PollChange[]; warnings: string[] }> {
+  const report = await runPoll(deps, exec, { source: 'tool' })
+  return { ledger: report.ledger, flipped: report.flipped, yielded: report.yielded, notes: report.notes, changed: report.changed, warnings: report.warnings }
 }
 
 function buildDispatchTool(deps: BossToolDeps): ToolDefinition {
@@ -725,7 +582,17 @@ function buildDispatchTool(deps: BossToolDeps): ToolDefinition {
             ...(parentCardId === undefined ? [] : [{ name: parentTag(parentCardId) }]),
           ],
         })
-        if (child.ok) cardId = child.cardId
+        if (child.ok) {
+          cardId = child.cardId
+          // First projection: the card says what the boss side thinks from the very
+          // first moment, so "ledger running / card todo" is never ambiguous.
+          const tag = await projectSubtask(deps, exec, { cardId }, 'running')
+          if (tag !== undefined) warnings.push(tag)
+          if (parentCardId !== undefined) {
+            const parentTag = await projectParent(deps, exec, await readLedgerSerialized(deps.ledgerPath()), taskKey)
+            if (parentTag !== undefined) warnings.push(parentTag)
+          }
+        }
         else if (child.warning !== undefined) warnings.push(child.warning)
 
         // The parent link is durable BEFORE the lock is released: the ledger write
@@ -1028,7 +895,7 @@ function buildStatusTool(deps: BossToolDeps): ToolDefinition {
         let events: SessionEvent[] = []
         if (record.mode === 'board-fallback') {
           // No session exists in this mode. Reading one would invent an owner.
-          const facts = await boardFacts(deps, exec, record)
+          const facts = await cardFacts(deps.board(), exec, record)
           if (facts.state !== undefined && facts.state !== record.state) {
             refreshed.push({ id, fromState: record.state, state: facts.state, lastActivityAt: record.lastActivityAt })
           }
@@ -1137,9 +1004,23 @@ function buildCollectTool(deps: BossToolDeps): ToolDefinition {
           note: 'another party executed this subtask card, so the boss agent stands down and does not settle it',
         })
       }
+      if (record.state === 'failed' && typeof record.result?.reason === 'string') {
+        // The judgement already decided why this one died (session-lost,
+        // ended-without-report, ...). Re-deriving a reason here would overwrite
+        // the only explanation the user has.
+        return json({
+          state: 'failed',
+          subtaskId,
+          sessionId: record.sessionId,
+          reason: record.result.reason,
+          decidedBy: 'liveness',
+          report: record.result,
+          note: 'the boss watchdog decided this subtask before it was collected; the reason above is that decision',
+        })
+      }
       if (record.mode === 'board-fallback') {
         // The board ran the card; it also owns the settlement. Read, never settle.
-        const facts = await boardFacts(deps, exec, record)
+        const facts = await cardFacts(deps.board(), exec, record)
         const verification = await verifySubtask(deps, subtaskId, record)
         void appendAudit(deps.auditDir(), 'collect', {
           subtaskId,
@@ -1252,7 +1133,7 @@ function buildCloseTool(deps: BossToolDeps): ToolDefinition {
       if (record.mode === 'board-fallback') {
         // Nothing of ours to cancel: the board opened the session and owns the
         // card. Closing here means "stop polling this subtask", said out loud.
-        const facts = await boardFacts(deps, exec, record)
+        const facts = await cardFacts(deps.board(), exec, record)
         const closed: CloseRecord = {
           at: Date.now(),
           cancelled: false,
@@ -1434,6 +1315,9 @@ function buildAnswerTool(deps: BossToolDeps): ToolDefinition {
         }
         record2.state = 'running'
         record2.lastActivityAt = now
+        // Stamp the delivery: until the child starts a NEWER turn, its previous
+        // turn ending must not be read as "died without reporting".
+        record2.lastNudgeAt = now
       })
       void appendAudit(deps.auditDir(), 'answer', {
         subtaskId,
@@ -1703,6 +1587,8 @@ function buildFinishTool(deps: BossToolDeps): ToolDefinition {
         target.finished = { at: Date.now(), outcome, ...(parentCardId === undefined ? {} : { cardId: parentCardId }), summary: summaryText }
         target.updatedAt = Date.now()
       })
+      const projection = await projectParent(deps, exec, ledger, taskKey).catch(() => undefined)
+      if (projection !== undefined) boardWarning = boardWarning ?? projection
       void appendAudit(deps.auditDir(), 'finish', {
         taskKey,
         actor: 'boss-agent',
@@ -1724,6 +1610,40 @@ function buildFinishTool(deps: BossToolDeps): ToolDefinition {
           ? {}
           : { note: 'some subtasks were neither done nor failed; the counts above are the whole truth' }),
       })
+    },
+  })
+}
+
+function buildWatchTool(deps: BossToolDeps): ToolDefinition {
+  return defineTool({
+    name: 'boss_watch',
+    description: [
+      'Long-poll one task (or one subtask) and return as soon as anything changes: use this INSTEAD of calling boss_status in a loop.',
+      'The first call for a filter establishes a baseline and returns immediately; after that it returns the moment a state, question, report or card column changes, or after timeoutMs (default 60000, max 300000) with an explicit timedOut:true.',
+      'Each wait iteration runs the same judgement pass the watchdog runs, so a worker whose turn ends without a report is noticed here within one iteration — you do not depend on the worker calling back.',
+      'Changes are reported with kind: added | removed | state | question | report | card.',
+    ].join(' '),
+    parameters: {
+      taskKey: { type: 'string', description: 'Watch every subtask of this boss task.' },
+      subtaskId: { type: 'string', description: 'Watch exactly this subtask.' },
+      timeoutMs: { type: 'integer', description: 'How long to wait when nothing changes (default 60000, capped at 300000).' },
+    },
+    output: { schema: { type: 'json' }, render: renderJson },
+    async execute(args, exec) {
+      const taskKey = typeof args.taskKey === 'string' ? args.taskKey.trim() : ''
+      const subtaskId = typeof args.subtaskId === 'string' ? args.subtaskId.trim() : ''
+      if (taskKey === '' && subtaskId === '') {
+        return refused('invalid-argument', 'boss_watch needs taskKey or subtaskId')
+      }
+      const raw = typeof args.timeoutMs === 'number' ? args.timeoutMs : Number(args.timeoutMs)
+      const timeoutMs = Number.isFinite(raw) ? Math.min(Math.max(raw, 1000), 300_000) : 60_000
+      const result = await waitForChanges(
+        deps,
+        exec,
+        { ...(taskKey === '' ? {} : { taskKey }), ...(subtaskId === '' ? {} : { subtaskId }) },
+        timeoutMs,
+      )
+      return json({ ok: true, ...result })
     },
   })
 }

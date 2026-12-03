@@ -120,6 +120,15 @@ export interface SubtaskRecord {
   yielded?: YieldRecord
   /** Non-fatal problems raised at dispatch time, so a later collect can repeat them (M1). */
   warnings?: string[]
+  /**
+   * When the boss last delivered something INTO this child session (boss_answer).
+   *
+   * The judgement needs it to tell "the worker is thinking about my answer" from
+   * "its turn ended and it delivered nothing": without it, the window between
+   * delivering an answer and the child starting its next turn looks exactly like a
+   * dead worker, and the subtask would be failed out from under a live session.
+   */
+  lastNudgeAt?: number
 }
 
 /**
@@ -152,11 +161,18 @@ export interface BossLedger {
 
 /** Absolute path of the ledger: `~/.dsh/boss-agent/ledger.json`. */
 export function defaultLedgerPath(home: string = homedir()): string {
+  // `DSH_BOSS_AGENT_HOME` exists so a test process can keep its own ledger instead
+  // of writing into the ledger the live process is using. It is a test seam, not a
+  // feature: nothing in production sets it, and the default is unchanged.
+  const override = process.env.DSH_BOSS_AGENT_HOME
+  if (override !== undefined && override !== '') return join(override, 'ledger.json')
   return join(home, '.dsh', 'boss-agent', 'ledger.json')
 }
 
 /** Absolute directory of the plugin's audit files (baseline snapshots, preset report). */
 export function defaultAuditDir(home: string = homedir()): string {
+  const override = process.env.DSH_BOSS_AGENT_HOME
+  if (override !== undefined && override !== '') return override
   return join(home, '.dsh', 'boss-agent')
 }
 

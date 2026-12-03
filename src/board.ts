@@ -216,6 +216,44 @@ export class BoardBridge {
     }
   }
 
+  /**
+   * Replace the MANAGED tags of one card and leave everything else alone.
+   *
+   * Managed means every tag starting with `boss:` — the plugin's own projection.
+   * The role tags (`boss`, `boss-parent:<id8>`, and whatever a human added) are
+   * preserved verbatim, and the card's COLUMN is never touched: a projection that
+   * moved cards would be inventing execution, which is exactly what the board
+   * integration must not do.
+   * @param exec - the calling tool's run context.
+   * @param cardId - the card to re-tag.
+   * @param managed - the boss: tags this card should carry now.
+   * @returns whether the card now carries them, with a warning when it does not.
+   */
+  async updateTags(exec: unknown, cardId: string, managed: readonly string[]): Promise<BoardWrite> {
+    const get = this.tool('task_board_get')
+    const update = this.tool('task_board_update')
+    if (get === undefined || update === undefined) {
+      return { ok: false, warning: 'board-unavailable: task_board_get/update are not registered, so card ' + cardId + ' keeps its previous projection' }
+    }
+    try {
+      const read = await get.execute({ taskId: cardId }, exec) as { ok?: unknown; task?: { tags?: Array<{ name: string; promptPrefix?: string }> } }
+      if (read?.ok === false || read?.task === undefined) return { ok: false, warning: 'board-read-refused: card ' + cardId + ' could not be read for re-tagging' }
+      const current = read.task.tags ?? []
+      const keep = current.filter(tag => typeof tag.name === 'string' && !tag.name.startsWith('boss:'))
+      const next = [...keep.map(tag => ({ name: tag.name, ...(tag.promptPrefix === undefined ? {} : { promptPrefix: tag.promptPrefix }) })), ...managed.map(name => ({ name }))]
+      const before = current.map(tag => tag.name).sort().join('|')
+      const after = next.map(tag => tag.name).sort().join('|')
+      // A card whose projection already matches must not be written again: every
+      // write would bump the board ledger and wake the GUI for nothing.
+      if (before === after) return { ok: true, cardId }
+      const value = boardValue(await update.execute({ taskId: cardId, tags: next }, exec))
+      if (value.ok) return { ok: true, cardId, detail: value.task }
+      return { ok: false, warning: 'board-tag-refused: ' + (value.code ?? 'unknown') + ': ' + (value.message ?? 'the board refused the tag update'), detail: value }
+    } catch (error) {
+      return { ok: false, warning: 'board-tag-failed: ' + messageOf(error) }
+    }
+  }
+
   /** Read one card back, so a caller can prove what the board holds. */
   async readCard(exec: unknown, cardId: string): Promise<unknown> {
     const tool = this.tool('task_board_get')

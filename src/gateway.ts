@@ -330,6 +330,20 @@ export class BossGateway {
   }
 }
 
+/**
+ * When the last turn ended, or undefined while a turn is still open.
+ * @param events - the session's newest events, oldest first.
+ * @returns the `turn/end` timestamp of the newest turn, if it is closed.
+ */
+export function lastTurnEnd(events: readonly SessionEvent[]): number | undefined {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event.type === 'turn/end') return event.time
+    if (event.type === 'turn/start') return undefined
+  }
+  return undefined
+}
+
 /** Whether the collected events end on a closed turn. */
 export function turnClosed(events: readonly SessionEvent[]): boolean {
   for (let index = events.length - 1; index >= 0; index -= 1) {

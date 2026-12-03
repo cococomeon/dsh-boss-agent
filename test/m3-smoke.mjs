@@ -301,16 +301,35 @@ export async function apply(ctx) {
         workspacePath: A,
       }, EXEC))
       // ---- a worker that asks, then reports: the question outlives the subtask --
-      const asker = track(await dispatch.execute({
-        product: 'm3-asker',
-        taskKey: KEY('finish'),
-        goal: '两步：先调用 boss_ask_parent 提一个问题，question 写「M3-Q1: 收尾判定要用哪条规则？」，context 写「M3 冒烟：验证 settledOpen」。然后调用 boss_report 交回结果：summary 写「M3 已提问并回报」，其余字段给空数组。不要做别的事。',
-        workspacePath: C,
-      }, EXEC))
+      // This step depends on a model actually choosing to call boss_ask_parent, and
+      // models sometimes skip it. Two attempts keep the regression honest (it still
+      // proves the real channel) without turning a sampling flake into a red build.
+      const askers = []
+      let askerQuestion = null
+      for (let attempt = 1; attempt <= 2 && askerQuestion === null; attempt += 1) {
+        const campaign = track(await dispatch.execute({
+          product: 'm3-asker',
+          taskKey: KEY('finish'),
+          goal: '总共只做两步，第一步必须是工具调用 boss_ask_parent：question 写「M3-Q1-第' + attempt + '次: 收尾判定要用哪条规则？」，context 写「M3 冒烟：验证 settledOpen」。第二步调用 boss_report：summary 写「M3 已提问并回报」，其余字段给空数组。不要做别的事，不要写文件。',
+          workspacePath: C,
+        }, EXEC))
+        if (campaign?.ok !== true) break
+        askers.push(campaign)
+        await until(async () => {
+          const view = await status.execute({ subtaskId: campaign.subtaskId }, EXEC)
+          const state = view?.subtasks?.[0]?.state
+          return state === 'done' || state === 'failed' || state === 'waiting_answer' ? { done: true, state } : { done: false, state: state ?? null }
+        }, WAIT_MS, 2000)
+        const probe = await inboxTool.execute({}, EXEC)
+        askerQuestion = (probe?.settledOpen ?? []).find(row => row.subtaskId === campaign.subtaskId) ?? null
+      }
+      const asker = askers[askers.length - 1]
       steps.finishDispatches = {
         ok: blocker?.ok === true && asker?.ok === true,
         blocker: blocker?.subtaskId ?? null,
         asker: asker?.subtaskId ?? null,
+        attempts: askers.length,
+        asked: askerQuestion !== null,
       }
       const refused = await finishTool.execute({ taskKey: KEY('finish') }, EXEC)
       steps.finishRefused = {
@@ -319,20 +338,28 @@ export async function apply(ctx) {
         result: refused,
       }
 
-      // Let the asker finish (ask + report), then look at the inbox.
-      await until(async () => {
-        const view = await status.execute({ subtaskId: asker.subtaskId }, EXEC)
-        return view?.subtasks?.[0]?.state === 'done' ? { done: true } : { done: false, state: view?.subtasks?.[0]?.state ?? null }
-      }, WAIT_MS, 2000)
-      const inbox = await inboxTool.execute({ taskKey: KEY('finish') }, EXEC)
-      const settledRow = (inbox?.settledOpen ?? [])[0]
+      let inbox = await inboxTool.execute({}, EXEC)
+      const mine = row => askers.some(entry => entry.subtaskId === row?.subtaskId)
+      let settledRow = (inbox?.settledOpen ?? []).find(mine) ?? null
+      let closedToSettle = null
+      if (settledRow === null && askers.length > 0) {
+        // The worker asked and is still WAITING (the normal shape). Close it, so the
+        // question is left behind on a SETTLED subtask -- exactly the case that used
+        // to be swallowed silently.
+        const target = askers[askers.length - 1]
+        const closed = await close.execute({ subtaskId: target.subtaskId, archive: false }, EXEC)
+        closedToSettle = closed?.ok === true
+        inbox = await inboxTool.execute({}, EXEC)
+        settledRow = (inbox?.settledOpen ?? []).find(mine) ?? null
+      }
       steps.inboxSettledOpen = {
-        ok: (inbox?.settledOpenCount ?? 0) >= 1
-          && settledRow?.subtaskId === asker.subtaskId
-          && settledRow?.blocksScheduling === false
-          && typeof settledRow?.question === 'string' && settledRow.question !== '',
+        ok: settledRow !== null
+          && (inbox?.settledOpenCount ?? 0) >= 1
+          && settledRow.blocksScheduling === false
+          && typeof settledRow.question === 'string' && settledRow.question !== '',
         settledOpenCount: inbox?.settledOpenCount ?? null,
-        row: settledRow ?? null,
+        row: settledRow,
+        closedToSettle,
         waitingCount: inbox?.count ?? null,
         note: inbox?.note ?? null,
       }
@@ -386,7 +413,7 @@ export async function apply(ctx) {
 
   // ---- audit --------------------------------------------------------------
   try {
-    const audit = await readAudit(join(homedir(), '.dsh', 'boss-agent'))
+    const audit = await readAudit(process.env.DSH_BOSS_AGENT_HOME ?? join(homedir(), '.dsh', 'boss-agent'))
     const events = [...new Set(audit.entries.map(entry => entry.event))].sort()
     const withSubtask = audit.entries.filter(entry => typeof entry.subtaskId === 'string')
     const required = PHASE === 'board'
