@@ -22,9 +22,25 @@ import { dirname, join } from 'node:path'
 /** Plugin name (the loader row's module identity). */
 export const name = '@linxin666/dsh-boss-agent/preset-worker'
 
-/** Tools a worker session must not see. Kept in sync with presets.ts by hand:
- * importing that module here would drag the whole row builder into this row. */
-const DENIED = ['boss_dispatch', 'boss_status', 'boss_collect', 'boss_close']
+/**
+ * Host tools a worker session must not see — everything this package registers
+ * EXCEPT `boss_report` / `boss_ask_parent`, which the worker-tools row adds.
+ *
+ * The list is exhaustive on purpose. Leaving a name out is not a cosmetic slip:
+ * a worker that can see `boss_answer` can answer its own question, and one that
+ * sees `boss_inbox` reads every other worker's questions. The M2 smoke asserts
+ * the resulting surface is exactly two boss_* names, so a new host tool must be
+ * added here (and to that assertion) in the same change.
+ */
+const DENIED = [
+  'boss_dispatch',
+  'boss_status',
+  'boss_collect',
+  'boss_close',
+  'boss_answer',
+  'boss_inbox',
+  'boss_summary',
+]
 
 /** Audit file recording which session the mask was installed for. */
 function auditPath(): string {

@@ -139,7 +139,8 @@ export function apply(ctx: PluginContext, config?: BossAgentConfig): void {
   // Preset registration is deferred: register() mounts a whole composition and
   // awaits its settlement, and doing that inside this row's own activation would
   // make the settlement wait on us.
-  const workerPluginUrl = new URL('./preset-worker.js', import.meta.url).href
+  const workerMaskUrl = new URL('./preset-worker.js', import.meta.url).href
+  const workerToolsUrl = new URL('./worker-tools.js', import.meta.url).href
   const finish = (report: PresetReport): PresetReport => {
     presetState.report = report
     // Only a preset that really registered may be pinned on a child session:
@@ -161,7 +162,7 @@ export function apply(ctx: PluginContext, config?: BossAgentConfig): void {
         if (typeof hostCtx.effect === 'function') hostCtx.effect(() => () => { void dispose() })
       }
       const timer = setTimeout(() => {
-        void registerBossPresets({ registry: presets, workerPluginUrl, onDispose })
+        void registerBossPresets({ registry: presets, workerMaskUrl, workerToolsUrl, onDispose })
           .then(finish)
           .catch((error: unknown) => {
             finish({ at: Date.now(), registered: [{ id: 'boss', ok: false, reason: String(error) }] })
@@ -189,9 +190,13 @@ export { buildTaskBook, buildTaskCore, sessionTitle } from './prompt.ts'
 export { buildBossTools, BOSS_TOOL_NAMES } from './tools.ts'
 export { BoardBridge, BOSS_TAG, parentTag } from './board.ts'
 export { BOSS_PRESET_ID, WORKER_PRESET_ID, bossComposition, workerComposition, registerBossPresets } from './presets.ts'
+export { buildWorkerTools, WORKER_TOOL_NAMES, callingSessionId } from './worker-tools.ts'
+export { expireWaiting, openQuestions, subtaskBySession } from './questions.ts'
+export { detectTakeover, BOSS_AGENT_INITIATOR } from './takeover.ts'
 export { readGitState, diffAgainstBaseline, insideBoundary } from './git.ts'
 export { selectWorkspace, judgeWorkspace } from './selection.ts'
 export { defaultAuditDir, defaultLedgerPath, readLedger, writeLedger, updateLedger } from './ledger.ts'
 export type { BossAgentConfig, ModelRoute, ProductConfig } from './config.ts'
 export type { SubtaskRecord, BossLedger, SubtaskState, SubtaskBaseline, CloseRecord } from './ledger.ts'
 export type { PresetReport } from './presets.ts'
+export type { Question, YieldRecord } from './ledger.ts'

@@ -19,7 +19,35 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 /** Lifecycle of one dispatched subtask. */
-export type SubtaskState = 'queued' | 'running' | 'waiting_answer' | 'done' | 'failed' | 'blocked' | 'stalled'
+export type SubtaskState = 'queued' | 'running' | 'waiting_answer' | 'done' | 'failed' | 'blocked' | 'stalled' | 'yielded'
+
+/**
+ * One question a worker raised through `boss_ask_parent`.
+ *
+ * The question is the durable half of the answer channel: it stays in the ledger
+ * after it is answered or after its subtask turns `stalled`, so a late answer, a
+ * summary, or a human reading the ledger all see what was asked.
+ */
+export interface Question {
+  id: string
+  text: string
+  askedAt: number
+  state: 'open' | 'answered'
+  options?: string[]
+  context?: string
+  answeredAt?: number
+  answer?: string
+}
+
+/** Record of a third party (a board run, a human, another agent) driving a subtask. */
+export interface YieldRecord {
+  at: number
+  /** Who took over, as the board recorded it. */
+  by: string
+  /** The foreign execution id, when the board exposed one. */
+  executionId?: string
+  reason: string
+}
 
 /**
  * Git state recorded at dispatch time.
@@ -75,6 +103,14 @@ export interface SubtaskRecord {
   settled?: { at: number; outcome: 'succeeded' | 'failed'; cardId?: string }
   /** How boss_close ended it (M1). */
   closed?: CloseRecord
+  /** The boss task this subtask belongs to (M2; absent on M0/M1 records). */
+  taskKey?: string
+  /** Which channel wrote {@link result} (M2; absent on records collected before it). */
+  reportChannel?: 'boss_report' | 'reply-json-block'
+  /** Questions raised through boss_ask_parent (M2). */
+  questions?: Question[]
+  /** Set when a third party took the subtask over (M2). */
+  yielded?: YieldRecord
   /** Non-fatal problems raised at dispatch time, so a later collect can repeat them (M1). */
   warnings?: string[]
 }

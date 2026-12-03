@@ -124,19 +124,22 @@ export function bossComposition(): PresetRow[] {
 
 /**
  * The composition of the worker preset.
- * @param workerPluginUrl - file URL of the tool-mask plugin this package ships.
+ *
+ * Two package rows do the role split, and they must stay separate: the MASK row
+ * removes the four boss host tools from the session's surface, while the TOOLS
+ * row registers the worker's own two. Registered from this scope, they are
+ * visible to worker sessions only — the boss session never sees boss_report.
+ * @param workerMaskUrl - file URL of the tool-mask plugin.
+ * @param workerToolsUrl - file URL of the worker-tools plugin.
  * @returns the rows.
  */
-export function workerComposition(workerPluginUrl: string): PresetRow[] {
+export function workerComposition(workerMaskUrl: string, workerToolsUrl: string): PresetRow[] {
   return [
     ...commonRows(WORKER_PERSONA, { read: true, readImage: true, write: true, edit: true }),
-    // The mask row: it removes this package's boss_* tools from every worker
-    // session's surface, which the global registration cannot do by itself.
-    { id: 'boss-worker-tools', name: workerPluginUrl },
-    // M2 reserves boss_report / boss_ask_parent here. They are NOT listed yet:
-    // a row naming an unbuilt entry fails the whole preset mount.
-    // The direct ask tool stays unmounted for this role so a worker cannot
-    // interrupt the user mid-dispatch; its questions go into the report.
+    { id: 'boss-worker-mask', name: workerMaskUrl },
+    { id: 'boss-worker-tools', name: workerToolsUrl },
+    // The direct ask tool stays unmounted for this role: a worker interrupts the
+    // human only through boss_ask_parent, which the boss batches.
     { id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user', disabled: true },
   ]
 }
@@ -155,7 +158,8 @@ export interface PresetReport {
  */
 export async function registerBossPresets(input: {
   registry: PresetRegistryFace | undefined
-  workerPluginUrl: string
+  workerMaskUrl: string
+  workerToolsUrl: string
   onDispose(dispose: () => void): void
 }): Promise<PresetReport> {
   const report: PresetReport = { at: Date.now(), registered: [] }
@@ -178,7 +182,7 @@ export async function registerBossPresets(input: {
       name: '老板-worker',
       description: '被派发的执行者：常规读写与命令工具，看不到 boss_* 派发工具。',
       order: 6,
-      plugins: workerComposition(input.workerPluginUrl),
+      plugins: workerComposition(input.workerMaskUrl, input.workerToolsUrl),
     },
   ]
   for (const definition of definitions) {

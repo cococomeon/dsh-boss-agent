@@ -10,16 +10,26 @@
 import { join } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { BossAgentConfig, ModelRoute } from './config.ts'
-import { readBossModel, readProduct, readStallMinutes, readSwitch } from './config.ts'
+import { readBossModel, readProduct, readStallMinutes, readSwitch, readWaitingMinutes } from './config.ts'
 import { turnClosed, type BossGateway, type SessionEvent } from './gateway.ts'
-import { readAuditFile, readLedgerSerialized, updateLedger, writeAuditFile, type CloseRecord, type SubtaskBaseline, type SubtaskRecord, type SubtaskState } from './ledger.ts'
+import { readAuditFile, readLedgerSerialized, updateLedger, writeAuditFile, type BossLedger, type BossTaskRecord, type CloseRecord, type SubtaskBaseline, type SubtaskRecord, type SubtaskState } from './ledger.ts'
+import { expireWaiting, openQuestions, questionView } from './questions.ts'
+import { detectTakeover } from './takeover.ts'
 import { buildTaskBook, buildTaskCore, sessionTitle } from './prompt.ts'
 import { BOSS_TAG, parentTag, type BoardBridge, type ToolRegistryFace } from './board.ts'
 import { diffAgainstBaseline, insideBoundary, readGitState, type GitState } from './git.ts'
 import { judgeWorkspace, selectWorkspace, type WorkspaceJudgment } from './selection.ts'
 
 /** Registered tool names, in registration order. */
-export const BOSS_TOOL_NAMES = ['boss_dispatch', 'boss_status', 'boss_collect', 'boss_close'] as const
+export const BOSS_TOOL_NAMES = [
+  'boss_dispatch',
+  'boss_status',
+  'boss_collect',
+  'boss_close',
+  'boss_answer',
+  'boss_inbox',
+  'boss_summary',
+] as const
 
 /** Unconstrained JSON the tools return (their output schema is the JSON node). */
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
@@ -272,6 +282,27 @@ async function settleCard(
   return { settled: true }
 }
 
+/**
+ * Serialize the "resolve or create this task's parent card" step per taskKey.
+ *
+ * Concurrent dispatches for one task are the normal M2 case (several products at
+ * once), and two of them racing the ledger read would each create a parent card —
+ * the board would then hold two roots for one task. The lock is in-process and
+ * keyed by taskKey; it covers only the decision, so the session work still runs
+ * in parallel afterwards.
+ */
+const taskLocks = new Map<string, Promise<unknown>>()
+
+async function withTaskLock<T>(taskKey: string, operation: () => Promise<T>): Promise<T> {
+  const previous = taskLocks.get(taskKey) ?? Promise.resolve()
+  const run = previous.then(operation, operation)
+  // The chain never rejects, so the next dispatch joins behind this one either
+  // way; the map holds one settled promise per taskKey, which is bounded by the
+  // number of tasks this process ever dispatches.
+  taskLocks.set(taskKey, run.catch(() => undefined))
+  return run
+}
+
 /** A short title for one dispatch. */
 function goalHead(goal: string, max = 60): string {
   const flat = goal.replace(/\s+/gu, ' ').trim()
@@ -294,7 +325,90 @@ function judgmentView(judgment: WorkspaceJudgment): Record<string, unknown> {
 
 /** Build every boss tool bound to one plugin instance. */
 export function buildBossTools(deps: BossToolDeps): ToolDefinition[] {
-  return [buildDispatchTool(deps), buildStatusTool(deps), buildCollectTool(deps), buildCloseTool(deps)]
+  return [
+    buildDispatchTool(deps),
+    buildStatusTool(deps),
+    buildCollectTool(deps),
+    buildCloseTool(deps),
+    buildAnswerTool(deps),
+    buildInboxTool(deps),
+    buildSummaryTool(deps),
+  ]
+}
+
+/**
+ * Read the ledger, flipping overdue waiting subtasks to `stalled`.
+ *
+ * Every read path (status, inbox, summary, answer) runs this so the waiting
+ * window means the same thing wherever a caller looks, and the flip is persisted
+ * once instead of being recomputed per tool and disagreeing.
+ * @param deps - tool dependencies.
+ * @returns the ledger plus the ids that flipped on this pass.
+ */
+async function refreshLedger(
+  deps: BossToolDeps,
+  exec: unknown,
+): Promise<{ ledger: BossLedger; flipped: string[]; yielded: string[]; notes: string[] }> {
+  const waitingMinutes = readWaitingMinutes(deps.config())
+  const now = Date.now()
+  let flipped: string[] = []
+  const ledger = await updateLedger(deps.ledgerPath(), current => {
+    flipped = expireWaiting(current, waitingMinutes, now)
+    return current
+  })
+  // Board reads cannot run inside the ledger queue, so takeover detection is a
+  // second pass over the document that was just read, persisted once.
+  const found = await markTakeovers(deps, exec, ledger)
+  if (found.marked.length > 0) {
+    await updateLedger(deps.ledgerPath(), current => {
+      for (const id of found.marked) {
+        const target = current.subtasks[id]
+        const source = ledger.subtasks[id]
+        if (target === undefined || source?.yielded === undefined) continue
+        target.yielded = source.yielded
+        target.state = 'yielded'
+        target.lastActivityAt = source.yielded.at
+      }
+    })
+  }
+  return { ledger, flipped, yielded: found.marked, notes: found.notes }
+}
+
+/**
+ * Mark every subtask whose card was taken over by someone else.
+ *
+ * Runs before a caller reads state, because a subtask another party is driving is
+ * no longer the boss agent's to refresh, settle or answer: it is `yielded`, and
+ * the summary has to say so.
+ * @param deps - tool dependencies.
+ * @param exec - the calling tool's run context.
+ * @param ledger - the ledger to inspect (mutated by the caller's write).
+ * @returns the ids that were newly marked, plus any read errors.
+ */
+async function markTakeovers(
+  deps: BossToolDeps,
+  exec: unknown,
+  ledger: BossLedger,
+): Promise<{ marked: string[]; notes: string[] }> {
+  const marked: string[] = []
+  const notes: string[] = []
+  for (const [subtaskId, record] of Object.entries(ledger.subtasks ?? {})) {
+    if (record === undefined) continue
+    if (record.yielded !== undefined) continue
+    if (record.state === 'done' || record.state === 'failed' || record.state === 'blocked') continue
+    const found = await detectTakeover(deps.board(), exec, record)
+    if (found.error !== undefined) {
+      notes.push(subtaskId + ': ' + found.error)
+      continue
+    }
+    if (found.yielded !== undefined) {
+      record.yielded = found.yielded
+      record.state = 'yielded'
+      record.lastActivityAt = found.yielded.at
+      marked.push(subtaskId)
+    }
+  }
+  return { marked, notes }
 }
 
 function buildDispatchTool(deps: BossToolDeps): ToolDefinition {
@@ -425,9 +539,10 @@ function buildDispatchTool(deps: BossToolDeps): ToolDefinition {
       let parentCardId: string | undefined
       let parentCreated = false
       let cardId: string | undefined
-      const replay = readSwitch(config, 'boardMirror') ? await readLedgerSerialized(deps.ledgerPath()) : undefined
-      const knownTask = replay?.tasks?.[taskKey]
       if (readSwitch(config, 'boardMirror')) {
+        await withTaskLock(taskKey, async () => {
+        const replay = await readLedgerSerialized(deps.ledgerPath())
+        const knownTask = replay.tasks?.[taskKey]
         const reusable = knownTask?.parentCardId
         if (reusable !== undefined && reusable !== '') {
           const existing = await deps.board().readCard(exec, reusable)
@@ -470,6 +585,28 @@ function buildDispatchTool(deps: BossToolDeps): ToolDefinition {
         })
         if (child.ok) cardId = child.cardId
         else if (child.warning !== undefined) warnings.push(child.warning)
+
+        // The parent link is durable BEFORE the lock is released: the ledger write
+        // that stores the subtask record happens far below, and a sibling dispatch
+        // waiting on this lock would otherwise read "no task yet" and build a
+        // second parent card for the same task.
+        if (parentCardId !== undefined) {
+          await updateLedger(deps.ledgerPath(), ledger => {
+            const existing = ledger.tasks?.[taskKey]
+            ledger.tasks = ledger.tasks ?? {}
+            ledger.tasks[taskKey] = {
+              taskKey,
+              title: existing?.title ?? (taskTitle !== '' ? taskTitle : '[boss] ' + product + ': ' + goalHead(goal, 40) + '（整体任务）'),
+              goal: existing?.goal ?? goal,
+              product: existing?.product ?? product,
+              parentCardId,
+              createdAt: existing?.createdAt ?? now,
+              updatedAt: Date.now(),
+              subtaskIds: existing?.subtaskIds ?? [],
+            }
+          })
+        }
+        })
       }
 
       const presetId = readSwitch(config, 'presets') ? deps.presetIds()?.worker : undefined
@@ -532,6 +669,7 @@ function buildDispatchTool(deps: BossToolDeps): ToolDefinition {
         baseline,
         result: {},
         prompt,
+        taskKey,
         ...(parentCardId === undefined ? {} : { parentCardId }),
         ...(cardId === undefined ? {} : { cardId }),
         ...(boundary.length === 0 ? {} : { boundary }),
@@ -613,9 +751,10 @@ function buildStatusTool(deps: BossToolDeps): ToolDefinition {
       schema: { type: 'json' },
       render: renderJson,
     },
-    async execute(args) {
+    async execute(args, exec) {
       const wanted = typeof args.subtaskId === 'string' ? args.subtaskId.trim() : ''
-      const ledger = await readLedgerSerialized(deps.ledgerPath())
+      const refresh = await refreshLedger(deps, exec)
+      const ledger = refresh.ledger
       const ids = wanted === '' ? Object.keys(ledger.subtasks) : [wanted]
       if (wanted !== '' && ledger.subtasks[wanted] === undefined) {
         return refused('subtask-not-found', 'no subtask with id ' + wanted)
@@ -623,7 +762,11 @@ function buildStatusTool(deps: BossToolDeps): ToolDefinition {
       const stallMinutes = readStallMinutes(deps.config())
       const gateway = deps.gateway()
       const rows: Record<string, unknown>[] = []
-      const refreshed: Array<{ id: string; state: SubtaskState; lastActivityAt: number }> = []
+      // `fromState` is the state the derivation STARTED from: between the read and
+      // the write below sit the session reads and two git probes, and a worker that
+      // asks a question in that window would otherwise have its waiting_answer
+      // clobbered back to running by a stale write (observed on the M2 smoke).
+      const refreshed: Array<{ id: string; fromState: SubtaskState; state: SubtaskState; lastActivityAt: number }> = []
       for (const id of ids) {
         const record = ledger.subtasks[id]
         if (record === undefined) continue
@@ -637,10 +780,14 @@ function buildStatusTool(deps: BossToolDeps): ToolDefinition {
         } catch (error) {
           note = 'session read failed: ' + messageOf(error)
         }
-        const derived = deriveState(record, events, stallMinutes, Date.now())
+        // A yielded or waiting subtask is not the boss agent's to refresh: the
+        // first belongs to somebody else now, the second waits for an answer.
+        const owned = record.yielded === undefined && record.state !== 'waiting_answer' && record.closed === undefined
+        const derived = owned ? deriveState(record, events, stallMinutes, Date.now()) : { state: record.state, lastActivityAt: record.lastActivityAt }
         if (derived.state !== record.state || derived.lastActivityAt !== record.lastActivityAt) {
-          refreshed.push({ id, state: derived.state, lastActivityAt: derived.lastActivityAt })
+          refreshed.push({ id, fromState: record.state, state: derived.state, lastActivityAt: derived.lastActivityAt })
         }
+        const questions = openQuestions(record).map(question => questionView(id, record, question, Date.now()))
         // The guardrails are re-read here on purpose: a child that wandered out
         // of bounds while still working is worth seeing before collect.
         const verification = await verifySubtask(deps, id, record).catch((error: unknown) => ({
@@ -651,6 +798,8 @@ function buildStatusTool(deps: BossToolDeps): ToolDefinition {
           state: derived.state,
           lastActivityAt: derived.lastActivityAt,
           lastOutput,
+          ...(questions.length === 0 ? {} : { questions }),
+          ...(questions.length === 0 ? {} : { waitingOnAnswer: true }),
           ...(verification.boundary === undefined ? {} : { boundary: verification.boundary }),
           ...(verification.branch === undefined ? {} : { branchCheck: verification.branch }),
           ...(verification.warnings.length === 0 ? {} : { warnings: verification.warnings }),
@@ -661,13 +810,21 @@ function buildStatusTool(deps: BossToolDeps): ToolDefinition {
         await updateLedger(deps.ledgerPath(), current => {
           for (const entry of refreshed) {
             const target = current.subtasks[entry.id]
-            if (target === undefined) continue
+            // Somebody moved the record while we were probing: their write wins.
+            if (target === undefined || target.state !== entry.fromState) continue
             target.state = entry.state
             target.lastActivityAt = entry.lastActivityAt
           }
         })
       }
-      return json({ ok: true, count: rows.length, subtasks: rows })
+      return json({
+        ok: true,
+        count: rows.length,
+        subtasks: rows,
+        ...(refresh.flipped.length === 0 ? {} : { waitingExpired: refresh.flipped }),
+        ...(refresh.yielded.length === 0 ? {} : { yielded: refresh.yielded }),
+        ...(refresh.notes.length === 0 ? {} : { notes: refresh.notes }),
+      })
     },
   })
 }
@@ -692,19 +849,37 @@ function buildCollectTool(deps: BossToolDeps): ToolDefinition {
     async execute(args, exec) {
       const subtaskId = String(args.subtaskId ?? '').trim()
       if (subtaskId === '') return refused('invalid-argument', 'subtaskId must not be empty')
-      const ledger = await readLedgerSerialized(deps.ledgerPath())
-      const record = ledger.subtasks[subtaskId]
+      const refresh = await refreshLedger(deps, exec)
+      const record = refresh.ledger.subtasks[subtaskId]
       if (record === undefined) return refused('subtask-not-found', 'no subtask with id ' + subtaskId)
+      if (record.yielded !== undefined) {
+        // Somebody else drives this card now. Reporting its git state as if we
+        // owned the subtask would be a lie about who is working there.
+        return json({
+          state: 'yielded',
+          subtaskId,
+          sessionId: record.sessionId,
+          yielded: record.yielded,
+          note: 'another party executed this subtask card, so the boss agent stands down and does not settle it',
+        })
+      }
       let text = ''
       try {
         text = await deps.gateway().lastAssistantText(record.sessionId)
       } catch (error) {
-        return refused('session-read-failed', messageOf(error), { subtaskId, sessionId: record.sessionId })
+        // A worker that already called boss_report does not need its transcript
+        // read; only a missing report does.
+        const stored = Object.keys(record.result ?? {}).length > 0
+        if (!stored) return refused('session-read-failed', messageOf(error), { subtaskId, sessionId: record.sessionId })
       }
       const verification = await verifySubtask(deps, subtaskId, record)
-      const report = parseReport(text)
+      // boss_report writes the report into the ledger as it happens; the fenced
+      // JSON block in the last reply stays as the fallback for a worker that
+      // never called it (and for every M0/M1 subtask).
+      const stored = Object.keys(record.result ?? {}).length > 0 ? record.result : undefined
+      const report = stored ?? parseReport(text)
       if (report === undefined) {
-        const settled = await settleCard(deps, exec, subtaskId, record, 'failed', 'collected without a structured report')
+        const settled = await settleCard(deps, exec, subtaskId, record, 'failed', 'collected without a structured report (the worker never called boss_report and its last reply carries no JSON block)')
         await updateLedger(deps.ledgerPath(), current => {
           const target = current.subtasks[subtaskId]
           if (target !== undefined) target.state = 'failed'
@@ -737,6 +912,9 @@ function buildCollectTool(deps: BossToolDeps): ToolDefinition {
         subtaskId,
         sessionId: record.sessionId,
         report,
+        // A result already in the ledger came from boss_report or from an earlier
+        // collect; the record says which, and a pre-M2 record says neither.
+        reportSource: stored === undefined ? 'reply-json-block' : (record.reportChannel ?? 'ledger'),
         ...(verification.boundary === undefined ? {} : { boundary: verification.boundary }),
         ...(verification.branch === undefined ? {} : { branchCheck: verification.branch }),
         ...(verification.warnings.length === 0 ? {} : { warnings: verification.warnings }),
@@ -791,9 +969,15 @@ function buildCloseTool(deps: BossToolDeps): ToolDefinition {
         }
       }
 
-      const hasReport = record.result !== undefined && Object.keys(record.result).length > 0
+      const refresh = await refreshLedger(deps, exec)
+      const current = refresh.ledger.subtasks[subtaskId] ?? record
+      const hasReport = current.result !== undefined && Object.keys(current.result).length > 0
       const outcome: 'succeeded' | 'failed' = hasReport ? 'succeeded' : 'failed'
-      const settled = await settleCard(deps, exec, subtaskId, record, outcome, hasReport ? 'closed by boss-agent after a structured report' : 'closed by boss-agent without a structured report')
+      // A yielded card belongs to whoever took it over: closing our session is
+      // cleanup, settling their card would rewrite their result.
+      const settled = current.yielded === undefined
+        ? await settleCard(deps, exec, subtaskId, current, outcome, hasReport ? 'closed by boss-agent after a structured report' : 'closed by boss-agent without a structured report')
+        : { settled: false, warning: 'yield-skipped-settle: card ' + (current.cardId ?? '') + ' was taken over by ' + current.yielded.by + ', so it was NOT settled; only this plugin\'s own session was stopped' }
       if (settled.warning !== undefined) warnings.push(settled.warning)
 
       const closed: CloseRecord = {
@@ -806,7 +990,8 @@ function buildCloseTool(deps: BossToolDeps): ToolDefinition {
         const target = current.subtasks[subtaskId]
         if (target === undefined) return
         target.closed = closed
-        target.state = hasReport ? 'done' : 'failed'
+        // A yielded subtask stays yielded: it is not this plugin's outcome to record.
+        target.state = target.yielded === undefined ? (hasReport ? 'done' : 'failed') : 'yielded'
         target.lastActivityAt = closed.at
         if (settled.settled) target.settled = { at: closed.at, outcome, ...(record.cardId === undefined ? {} : { cardId: record.cardId }) }
       })
@@ -827,6 +1012,233 @@ function buildCloseTool(deps: BossToolDeps): ToolDefinition {
         note: cancelled
           ? 'The active turn was cancelled. The session itself still exists' + (archived ? ' but is archived (hidden from the workspace surfaces).' : ' and is still listed.')
           : 'The turn was NOT confirmed cancelled, so treat the child as possibly still running.',
+      })
+    },
+  })
+}
+
+/** The sentence every caller gets, so the rule is never paraphrased differently. */
+const VERDICT_RULE = "收尾判定规则：readyToClose 为 true 当且仅当该任务下没有任何子任务处于 running / queued / waiting_answer / stalled 之一。   · done、failed、blocked、yielded 都算\"已结束\"，不阻止收尾：failed/blocked 是要汇报的结论（必须连同原因列出），yielded 表示已被第三方接管、不再由 boss 驱动。   · waiting_answer 阻止收尾：还有问题没答完，先 boss_answer。   · stalled 阻止收尾：通常是等待超时或长时间无活动，先 boss_answer 或 boss_close 处理。   · running / queued 阻止收尾：还在动。   一句话判词：可以收尾 = 全部子任务都已结束（含失败与让位）；还不能收尾 = 还有 N 项在进行 / 待答 / 停滞。"
+
+function buildAnswerTool(deps: BossToolDeps): ToolDefinition {
+  return defineTool({
+    name: 'boss_answer',
+    description: [
+      'Answer one question a worker raised through boss_ask_parent, and put that subtask back to running.',
+      'The answer is delivered into the SAME child session as a user message, so the worker continues from where it stopped instead of restarting.',
+      'Omit questionId to answer the oldest open question of that subtask. Read the open ones with boss_inbox first.',
+      'Refuses with no-open-question when there is nothing to answer, and never answers a subtask another party took over.',
+    ].join(' '),
+    parameters: {
+      subtaskId: { type: 'string', required: true, description: 'The waiting subtask.' },
+      answer: { type: 'string', required: true, description: 'The decision, in words the worker can act on.' },
+      questionId: { type: 'string', description: 'One specific open question. Omitted: the oldest open one.' },
+    },
+    output: { schema: { type: 'json' }, render: renderJson },
+    async execute(args, exec) {
+      const subtaskId = String(args.subtaskId ?? '').trim()
+      const answer = String(args.answer ?? '').trim()
+      const questionId = typeof args.questionId === 'string' ? args.questionId.trim() : ''
+      if (subtaskId === '') return refused('invalid-argument', 'subtaskId must not be empty')
+      if (answer === '') return refused('invalid-argument', 'answer must not be empty')
+      const refresh = await refreshLedger(deps, exec)
+      const record = refresh.ledger.subtasks[subtaskId]
+      if (record === undefined) return refused('subtask-not-found', 'no subtask with id ' + subtaskId)
+      if (record.yielded !== undefined) {
+        return refused('yielded', 'subtask ' + subtaskId + ' was taken over by ' + record.yielded.by + '; the boss agent does not answer for it', { yielded: record.yielded })
+      }
+      const open = openQuestions(record)
+      const target = questionId === '' ? open[0] : open.find(question => question.id === questionId)
+      if (target === undefined) {
+        return refused('no-open-question', questionId === ''
+          ? 'subtask ' + subtaskId + ' has no open question'
+          : 'no open question ' + questionId + ' on subtask ' + subtaskId, {
+          openQuestions: open.map(question => ({ questionId: question.id, question: question.text })),
+        })
+      }
+      const message = [
+        '【boss 答复】问题 ' + target.id,
+        '问题：' + target.text,
+        '',
+        '答复：' + answer,
+        '',
+        '（来自 dsh-boss-agent：继续你的任务；完成后用 boss_report 交回结论。）',
+      ].join('\n')
+      try {
+        await deps.gateway().prompt(record.sessionId, message)
+      } catch (error) {
+        return refused('deliver-failed', messageOf(error), { subtaskId, questionId: target.id, sessionId: record.sessionId })
+      }
+      const now = Date.now()
+      await updateLedger(deps.ledgerPath(), current => {
+        const record2 = current.subtasks[subtaskId]
+        if (record2 === undefined) return
+        const question = (record2.questions ?? []).find(item => item.id === target.id)
+        if (question !== undefined) {
+          question.state = 'answered'
+          question.answeredAt = now
+          question.answer = answer
+        }
+        record2.state = 'running'
+        record2.lastActivityAt = now
+      })
+      return json({
+        ok: true,
+        subtaskId,
+        questionId: target.id,
+        delivered: true,
+        sessionId: record.sessionId,
+        state: 'running',
+        note: 'The answer is a user message in the child session; the worker continues from there.',
+      })
+    },
+  })
+}
+
+function buildInboxTool(deps: BossToolDeps): ToolDefinition {
+  return defineTool({
+    name: 'boss_inbox',
+    description: [
+      'List every question workers are still waiting on, grouped by boss task, so the boss can batch them into ONE question to the human.',
+      'Each row: questionId, subtaskId, product, workspace, the question, its options, how long it has waited, and the subtask state.',
+      'Only subtasks that are waiting on an answer appear here (waiting_answer or stalled); a subtask that already reported is not waiting.',
+      'Read-only apart from the waiting-window refresh (a subtask past waitingMinutes turns stalled and keeps its question).',
+    ].join(' '),
+    parameters: {
+      taskKey: { type: 'string', description: 'Only questions of this boss task. Omitted: every task.' },
+    },
+    output: { schema: { type: 'json' }, render: renderJson },
+    async execute(args, exec) {
+      const wanted = typeof args.taskKey === 'string' ? args.taskKey.trim() : ''
+      const refresh = await refreshLedger(deps, exec)
+      const now = Date.now()
+      const groups = new Map<string, { taskKey: string; parentCardId?: string; questions: Record<string, unknown>[] }>()
+      let total = 0
+      for (const [subtaskId, record] of Object.entries(refresh.ledger.subtasks ?? {})) {
+        if (record === undefined) continue
+        if (record.state !== 'waiting_answer' && record.state !== 'stalled') continue
+        if (record.state === 'stalled' && openQuestions(record).length === 0) continue
+        const open = openQuestions(record)
+        if (open.length === 0) continue
+        const key = record.taskKey ?? ''
+        if (wanted !== '' && key !== wanted) continue
+        const task = key === '' ? undefined : refresh.ledger.tasks?.[key]
+        const group = groups.get(key) ?? {
+          taskKey: key === '' ? '(no taskKey)' : key,
+          ...(task?.parentCardId === undefined ? {} : { parentCardId: task.parentCardId }),
+          questions: [],
+        }
+        for (const question of open) {
+          group.questions.push(questionView(subtaskId, record, question, now) as unknown as Record<string, unknown>)
+          total += 1
+        }
+        groups.set(key, group)
+      }
+      return json({
+        ok: true,
+        count: total,
+        waitingSubtasks: [...groups.values()].reduce((sum, group) => sum + group.questions.length, 0),
+        groups: [...groups.values()],
+        ...(refresh.flipped.length === 0 ? {} : { waitingExpired: refresh.flipped }),
+        note: total === 0
+          ? 'nothing is waiting on an answer'
+          : 'batch these into one message to the human, then answer each with boss_answer',
+      })
+    },
+  })
+}
+
+function buildSummaryTool(deps: BossToolDeps): ToolDefinition {
+  return defineTool({
+    name: 'boss_summary',
+    description: [
+      'Whole-task wrap-up view: the parent card, every subtask with its state, report summary, boundary violations, branch check and pending questions, the counts per state, and a readyToClose verdict.',
+      'Verdict rule: readyToClose is true only when NO subtask is running / queued / waiting_answer / stalled. done, failed, blocked and yielded all count as settled and never block closing; failed and blocked are reported as failures with their reason, yielded is flagged as taken over by another party.',
+      'Failures are listed separately, so one failed product never hides behind another product\'s success.',
+      'Read-only apart from the waiting-window refresh and takeover detection.',
+    ].join(' '),
+    parameters: {
+      taskKey: { type: 'string', required: true, description: 'The boss task to summarise (the taskKey boss_dispatch returned).' },
+    },
+    output: { schema: { type: 'json' }, render: renderJson },
+    async execute(args, exec) {
+      const taskKey = String(args.taskKey ?? '').trim()
+      if (taskKey === '') return refused('invalid-argument', 'taskKey must not be empty')
+      const refresh = await refreshLedger(deps, exec)
+      const ledger = refresh.ledger
+      const task: BossTaskRecord | undefined = ledger.tasks?.[taskKey]
+      const ids = task?.subtaskIds?.filter(id => ledger.subtasks[id] !== undefined)
+        ?? Object.entries(ledger.subtasks ?? {}).filter(([, record]) => record?.taskKey === taskKey).map(([id]) => id)
+      if (ids.length === 0) {
+        return refused('task-not-found', 'no subtask belongs to boss task ' + taskKey, { taskKey })
+      }
+      const counts = { done: 0, failed: 0, blocked: 0, stalled: 0, waiting_answer: 0, running: 0, queued: 0, yielded: 0 }
+      const rows: Record<string, unknown>[] = []
+      const failures: Record<string, unknown>[] = []
+      const pending: Record<string, unknown>[] = []
+      const yielded: Record<string, unknown>[] = []
+      for (const id of ids) {
+        const record = ledger.subtasks[id]
+        if (record === undefined) continue
+        counts[record.state] = (counts[record.state] ?? 0) + 1
+        const verification = record.yielded === undefined
+          ? await verifySubtask(deps, id, record).catch(() => ({ warnings: ['verification-failed'] } as Verification))
+          : ({ warnings: [] } as Verification)
+        const questions = openQuestions(record).map(question => questionView(id, record, question, Date.now()))
+        const report = record.result ?? {}
+        const row = {
+          subtaskId: id,
+          product: record.product,
+          workspacePath: record.workspacePath,
+          workspaceId: record.workspaceId,
+          state: record.state,
+          title: record.goal.length > 80 ? record.goal.slice(0, 77) + '...' : record.goal,
+          reportSummary: typeof report.summary === 'string' ? report.summary : '',
+          reportOpen: Array.isArray(report.open) ? report.open : [],
+          boundary: verification.boundary === undefined ? null : {
+            checked: verification.boundary.checked,
+            violations: verification.boundary.violations,
+          },
+          branchCheck: verification.branch === undefined ? null : verification.branch,
+          questions,
+          lastActivityAt: record.lastActivityAt,
+          ...(record.yielded === undefined ? {} : { yielded: record.yielded }),
+          ...(record.closed === undefined ? {} : { closed: record.closed }),
+          ...(verification.warnings.length === 0 ? {} : { warnings: verification.warnings }),
+        }
+        rows.push(row as unknown as Record<string, unknown>)
+        if (record.state === 'failed' || record.state === 'blocked') {
+          const reason = typeof report.reason === 'string'
+            ? report.reason
+            : record.state === 'blocked'
+              ? 'dispatch was refused (no workspace was usable)'
+              : 'the subtask did not produce a structured report'
+          failures.push({ subtaskId: id, product: record.product, state: record.state, reason, title: row.title })
+        }
+        if (record.state === 'waiting_answer' || record.state === 'stalled') {
+          pending.push({ subtaskId: id, product: record.product, state: record.state, questions: questions.length })
+        }
+        if (record.state === 'yielded') {
+          yielded.push({ subtaskId: id, product: record.product, by: record.yielded?.by ?? 'third-party' })
+        }
+      }
+      const blocking = counts.running + counts.queued + counts.waiting_answer + counts.stalled
+      const readyToClose = blocking === 0
+      return json({
+        ok: true,
+        taskKey,
+        ...(task?.parentCardId === undefined ? {} : { parentCardId: task.parentCardId }),
+        ...(task?.title === undefined ? {} : { taskTitle: task.title }),
+        counts,
+        subtasks: rows,
+        failures,
+        pending,
+        yielded,
+        readyToClose,
+        verdict: readyToClose ? '可以收尾：全部子任务都已结束（失败项与让位项列在上面）' : '还不能收尾：还有 ' + blocking + ' 项在进行 / 待答 / 停滞',
+        verdictRule: VERDICT_RULE,
+        ...(refresh.flipped.length === 0 ? {} : { waitingExpired: refresh.flipped }),
+        ...(refresh.yielded.length === 0 ? {} : { newlyYielded: refresh.yielded }),
       })
     },
   })

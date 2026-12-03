@@ -404,6 +404,16 @@ export async function apply(ctx) {
     } else {
       const read = await status.execute({ subtaskId: legacy[0] }, EXEC)
       const row = read?.subtasks?.[0]
+      // boss_collect on a pre-M2 record: it must answer from the ledger instead of
+      // crashing on a session that this process cannot see.
+      const legacyCollected = await collect.execute({ subtaskId: legacy[0] }, EXEC)
+      steps.legacyCollect = {
+        ok: legacyCollected?.ok !== false
+          && (legacyCollected?.state === 'done' || legacyCollected?.state === 'failed' || legacyCollected?.state === 'yielded'),
+        state: legacyCollected?.state ?? null,
+        source: legacyCollected?.reportSource ?? null,
+        reason: legacyCollected?.reason ?? null,
+      }
       steps.legacyLedger = {
         ok: read?.ok === true && row?.subtaskId === legacy[0] && typeof row?.state === 'string',
         subtaskId: legacy[0],
@@ -450,5 +460,6 @@ export async function apply(ctx) {
     && steps.workerSurface?.ok
     && steps.close?.ok
     && steps.legacyLedger?.ok
+    && steps.legacyCollect?.ok
   finish(pass ? 0 : 11)
 }

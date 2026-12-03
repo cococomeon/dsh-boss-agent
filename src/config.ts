@@ -41,6 +41,12 @@ export interface BossAgentConfig {
   readonly guardEnabled?: boolean
   /** Register the `boss` and `boss-worker` agent presets on activation. */
   readonly presets?: boolean
+  /**
+   * How long a worker's question may stay unanswered before its subtask turns
+   * `stalled`. Fractional values are allowed on purpose (the M2 smoke uses a
+   * few seconds) — a real deployment leaves it at 30.
+   */
+  readonly waitingMinutes?: number
 }
 
 /** Stall window used when the row does not configure one. */
@@ -89,6 +95,20 @@ export function readStallMinutes(config: BossAgentConfig | undefined): number {
 /** Read the boss-level default route. */
 export function readBossModel(config: BossAgentConfig | undefined): ModelRoute | undefined {
   return readRoute(config?.bossModel)
+}
+
+/** Waiting window used when the row does not configure one. */
+export const DEFAULT_WAITING_MINUTES = 30
+
+/**
+ * Read the waiting window in minutes.
+ * @param config - the row configuration.
+ * @returns a positive number of minutes; anything unusable falls back to 30.
+ */
+export function readWaitingMinutes(config: BossAgentConfig | undefined): number {
+  const raw = plain<unknown>(config?.waitingMinutes)
+  const value = typeof raw === 'number' ? raw : Number(raw)
+  return Number.isFinite(value) && value > 0 ? value : DEFAULT_WAITING_MINUTES
 }
 
 /**

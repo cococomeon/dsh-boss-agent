@@ -1,0 +1,27 @@
+# M2 capability smoke overlay: the delivered plugin row plus a probe, inside a
+# freshly booted dsh process with a private DSH home and private git sandboxes
+# (see test/run-m2-smoke.sh), on an OS-chosen port.
+#
+# waitingMinutes is deliberately tiny (0.2 min = 12 s) so the waiting-window case
+# is testable in seconds; a real deployment keeps the default 30.
+#
+# dsh-pocket and dsh-wechat are disabled so this throwaway process never touches
+# the live server's tunnel or WeChat binding.
+- id: dsh-pocket
+  disabled: true
+- id: dsh-wechat
+  disabled: true
+- insert:
+    - id: boss-agent
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/lib/index.js
+      config:
+        stallMinutes: 15
+        waitingMinutes: 0.2
+        products:
+          m2:
+            workspaces:
+              - /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/.smoke/m2/a
+              - /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/.smoke/m2/c
+              - /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/.smoke/m2/d
+    - id: boss-agent-smoke
+      name: /Users/lee/Documents/deepseek-harness/default-workspace/dsh-boss-agent/test/m2-smoke.mjs

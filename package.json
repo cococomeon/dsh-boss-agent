@@ -7,6 +7,7 @@
   "exports": {
     ".": "./lib/index.js",
     "./preset-worker": "./lib/preset-worker.js",
+    "./worker-tools": "./lib/worker-tools.js",
     "./src/*": "./src/*",
     "./package.json": "./package.json"
   },
